@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Secrets / local config
+.env
+credentials.json
+token.json
+*.key
+
+# Runtime data
+data/
+*.sqlite3
+*.db
+
+# Client files (never commit financial data)
+client_files/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
