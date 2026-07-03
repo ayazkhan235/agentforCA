@@ -69,3 +69,9 @@ def test_pick_best_skips_output_file(tmp_path):
 
 def test_pick_best_empty_folder(tmp_path):
     assert pick_best_file(tmp_path) is None
+
+
+def test_pick_best_file_skips_taxpower_excel_output(tmp_path):
+    """Re-running a period must not re-ingest the system's own TaxPower Excel."""
+    (tmp_path / "ABC_GSTR1_062026.xlsx").write_bytes(b"PK\x03\x04fake")
+    assert pick_best_file(tmp_path) is None

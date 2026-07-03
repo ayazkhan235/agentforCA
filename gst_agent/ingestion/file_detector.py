@@ -60,8 +60,11 @@ def pick_best_file(folder: Path) -> tuple[Path, str] | None:
     for p in folder.iterdir():
         if not p.is_file():
             continue
-        # Skip our own output files.
+        # Skip our own output files: the portal JSON (GSTR1_<period>.json)
+        # and the TaxPower import Excel (<CODE>_GSTR1_<period>.xlsx).
         if p.name.startswith("GSTR1_") and p.suffix == ".json":
+            continue
+        if "_GSTR1_" in p.name and p.suffix in (".xlsx", ".xls"):
             continue
         fmt = detect_format(p)
         if fmt != FORMAT_UNKNOWN:
