@@ -25,6 +25,9 @@ The whole thing runs as a **local service on a Windows PC inside the firm's LAN*
 (it must, to reach Tally on port 9000). Sensitive data stays on-premise. No
 dashboard, no approval buttons — plain email notifications only.
 
+> **For developers:** see [DEVELOPER.md](DEVELOPER.md) for a module-by-module,
+> function-by-function map of the codebase.
+
 ---
 
 ## Quick start

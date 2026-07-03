@@ -16,8 +16,10 @@ data/
 *.sqlite3
 *.db
 
-# Client files (never commit financial data)
+# Client files / backups / logs (never commit financial data)
 client_files/
+backups/
+logs/
 
 # OS / editor
 .DS_Store
