@@ -10,9 +10,12 @@ Flow (per client, per period)::
                 ├─ Excel        → parse standard template
                 └─ unknown      → notify CA, skip
            ─► RECONCILED ─► DONE / BLOCKED
-           ─► Notification email sent, CA files manually on GST portal
+           ─► Notification email sent; CA imports the Excel into TaxPower,
+              TaxPower fetches GSTR-2B + reconciles, CA signs (DSC/EVC) and files.
 
-No approval gate. CA receives a plain email and uploads the ready-to-file JSON.
+No approval gate here (Option A — TaxPower route). GSTR-2B is NOT fetched by this
+system: TaxPower does that itself with its own portal credentials. The dormant
+GSTzen adapter (gst/provider_gstzen.py) exists for the API route if ever needed.
 Every step is idempotent: re-running for the same client+period updates the same job.
 """
 
@@ -25,6 +28,7 @@ from pathlib import Path
 
 from .db import Database
 from .gst.provider import GstProvider
+from .gst.taxpower_excel import TaxPowerExcelExporter
 from .ingestion.client_matcher import ClientMatcher
 from .ingestion.email_gmail import FetchedEmail, MailSource
 from .ingestion.excel_parser import parse_excel_template
@@ -155,8 +159,12 @@ class Orchestrator:
             job.status = JobStatus.TALLY_EXPORTED
             self._db.save_job(job)
 
-            gstr2b = self._gsp.fetch_gstr2b(client.gstin, job.period)
-            issues, itc_diff = report.build_report(sales, purchases=[], gstr2b=gstr2b)
+            # Option A (TaxPower route): GSTR-2B reconciliation happens inside
+            # TaxPower — it fetches 2B with its own portal credentials when the
+            # CA opens the return. Only structural pre-validation runs here
+            # (MISSING_GSTIN, duplicates, negative amounts, date range).
+            # For the API route (early ITC alerts), see gst/provider_gstzen.py.
+            issues, itc_diff = report.build_report(sales, purchases=[], gstr2b=[])
             job.issues = issues
 
             draft = ReturnDraft(
@@ -166,6 +174,11 @@ class Orchestrator:
                 itc_mismatch=itc_diff,
             )
             return_path = self._store.save_return_file(job.client_code, job.period, draft)
+            # TaxPower-importable Excel next to the JSON; the CA imports this
+            # into TaxPower, which then fetches GSTR-2B, reconciles, and files.
+            taxpower_path = TaxPowerExcelExporter(return_path.parent).write_gstr1(
+                draft, job.client_code
+            )
             job.draft = draft
             job.status = JobStatus.RECONCILED
             self._db.save_job(job)
@@ -183,16 +196,28 @@ class Orchestrator:
         except Exception as exc:  # noqa: BLE001
             return self._fail(job, f"{type(exc).__name__}: {exc}")
 
+        # Persist the final status BEFORE notifying, and never let a flaky SMTP
+        # crash the run after the work is done — log and continue instead.
         if job.blocking_issues:
             job.status = JobStatus.BLOCKED
             self._db.save_job(job)
-            self._notify_blocked(client, job)
+            self._safe_notify(self._notify_blocked, client, job)
         else:
             job.status = JobStatus.DONE
             self._db.save_job(job)
-            self._notify_ready(client, job, return_path, sales)
+            self._safe_notify(
+                self._notify_ready, client, job, return_path, sales,
+                taxpower_path=taxpower_path,
+            )
 
         return job
+
+    def _safe_notify(self, fn, *args, **kwargs) -> None:
+        """Send a notification, downgrading any notifier failure to a log line."""
+        try:
+            fn(*args, **kwargs)
+        except Exception:  # noqa: BLE001 - notification must never sink a completed job
+            log.exception("notification failed (job state already saved)")
 
     # --- Invoice extraction (multi-format) --------------------------------
     def _extract_invoices(
@@ -250,7 +275,10 @@ class Orchestrator:
         return None, ""
 
     # --- Notification helpers -------------------------------------------
-    def _notify_ready(self, client, job: Job, file_path: Path, sales: list) -> None:
+    def _notify_ready(
+        self, client, job: Job, file_path: Path, sales: list,
+        *, taxpower_path: Path | None = None,
+    ) -> None:
         total_tax = sum((inv.igst + inv.cgst + inv.sgst for inv in sales), Decimal("0"))
         period_fmt = _format_period(job.period)
         warnings = [i for i in job.issues if i.severity.value == "warning"]
@@ -258,11 +286,16 @@ class Orchestrator:
         if warnings:
             lines = "\n".join(f"  ⚠ {w.message}" for w in warnings)
             warn_block = f"\n\nWarnings ({len(warnings)}):\n{lines}"
+        taxpower_line = (
+            f"TaxPower import file: {taxpower_path}\n" if taxpower_path else ""
+        )
         body = (
-            f"File saved to: {file_path}\n"
+            f"{taxpower_line}"
+            f"Portal JSON (backup): {file_path}\n"
             f"Invoices: {len(sales)} | Total tax: ₹{int(total_tax):,}"
             f"{warn_block}\n\n"
-            "Next step: Upload the file to the GST portal and file with DSC/EVC."
+            "Next step: Open TaxPower → Import the Excel file above → TaxPower "
+            "fetches GSTR-2B and reconciles → review, sign with DSC/EVC, and file."
         )
         self._notify.send(
             f"GSTR-1 ready — {client.name}, {period_fmt}",

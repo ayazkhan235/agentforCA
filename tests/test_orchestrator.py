@@ -93,6 +93,10 @@ def test_happy_path_saves_file_and_notifies(tmp_path):
     return_file = tmp_path / "ABC" / "062026" / "GSTR1_062026.json"
     assert return_file.exists(), "GSTR-1 JSON must be written to the client folder"
 
+    # TaxPower import Excel must be written next to it (Option A deliverable).
+    taxpower_file = tmp_path / "ABC" / "062026" / "ABC_GSTR1_062026.xlsx"
+    assert taxpower_file.exists(), "TaxPower import Excel must be written"
+
     # Nothing was filed at the GSP — the CA does that manually.
     assert gsp.filed == {}
 
