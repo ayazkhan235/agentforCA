@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -116,10 +117,13 @@ def main() -> None:
     p_proc.add_argument("--client", help="process a single client code only")
 
     args = parser.parse_args()
-    db = Database(s.db_path)
-    _sync_csv(db)
 
     period = args.period or _current_period()
+    if not re.match(r"^(0[1-9]|1[0-2])\d{4}$", period):
+        parser.error(f"invalid --period {period!r}: want MMYYYY, e.g. 062026")
+
+    db = Database(s.db_path)
+    _sync_csv(db)
 
     if args.command == "ingest":
         orch = build_orchestrator(db)

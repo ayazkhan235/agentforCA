@@ -35,24 +35,39 @@ def sync_clients(db: Database, clients_csv: Path) -> int:
     if not clients_csv.exists():
         log.info("clients.csv not found at %s — skipping client sync", clients_csv)
         return 0
-    count = 0
+    count = skipped = 0
     with clients_csv.open(newline="", encoding="utf-8-sig") as fh:
-        for row in csv.DictReader(fh):
-            row = {k.strip(): (v.strip() if v else "") for k, v in row.items()}
-            emails = [e.strip() for e in row.get("email", "").split(";") if e.strip()]
-            keywords = [k.strip() for k in row.get("keywords", "").split(",") if k.strip()]
-            client = Client(
-                code=row["code"],
-                name=row["name"],
-                gstin=row["gstin"],
-                email_addresses=emails,
-                subject_keywords=keywords,
-                tally_company=row.get("tally_company") or None,
-                file_password=row.get("file_password") or None,
-            )
+        for lineno, row in enumerate(csv.DictReader(fh), start=2):
+            # One malformed row must never abort the whole monthly run —
+            # skip it loudly and keep syncing the rest.
+            try:
+                row = {(k or "").strip(): (v.strip() if v else "")
+                       for k, v in row.items()}
+                code = row.get("code", "")
+                name = row.get("name", "")
+                gstin = row.get("gstin", "")
+                if not (code and name and gstin):
+                    raise ValueError("code, name and gstin are all required")
+                emails = [e.strip() for e in row.get("email", "").split(";") if e.strip()]
+                keywords = [k.strip() for k in row.get("keywords", "").split(",") if k.strip()]
+                client = Client(
+                    code=code,
+                    name=name,
+                    gstin=gstin,
+                    email_addresses=emails,
+                    subject_keywords=keywords,
+                    tally_company=row.get("tally_company") or None,
+                    file_password=row.get("file_password") or None,
+                )
+            except (ValueError, KeyError) as exc:
+                skipped += 1
+                log.error("clients.csv line %d skipped: %s", lineno, exc)
+                continue
             db.upsert_client(client)
             count += 1
             log.debug("upserted client %s (%s)", client.code, client.name)
+    if skipped:
+        log.warning("clients.csv: %d row(s) skipped — fix and re-run", skipped)
     log.info("synced %d client(s) from clients.csv", count)
     return count
 

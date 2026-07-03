@@ -31,6 +31,13 @@ from ..models import Attachment
 
 log = logging.getLogger("gst_agent.filing_store")
 
+# Attachments larger than this skip the content-peek (openpyxl/pypdf could OOM
+# on a decompression bomb) and are filed by filename signal only.
+MAX_PEEK_BYTES = 30 * 1024 * 1024
+
+_CODE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_PERIOD_RE = re.compile(r"^(0[1-9]|1[0-2])\d{4}$")   # MMYYYY, month 01-12
+
 _KIND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("sales", re.compile(r"sale|gstr[-_ ]?1|outward|b2b|customer|client", re.I)),
     ("purchase", re.compile(r"purchase|inward|gstr[-_ ]?2|itc|supplier|vendor", re.I)),
@@ -137,6 +144,12 @@ class FilingStore:
         self.root = Path(files_root)
 
     def folder_for(self, client_code: str, period: str) -> Path:
+        """Client period folder. Both components are validated so a bad value in
+        clients.csv (or a CLI typo) can never escape files_root or create junk."""
+        if not _CODE_RE.match(client_code):
+            raise ValueError(f"invalid client code {client_code!r}")
+        if not _PERIOD_RE.match(period):
+            raise ValueError(f"invalid period {period!r} (want MMYYYY)")
         return self.root / client_code / period
 
     def save_attachment(
@@ -157,7 +170,11 @@ class FilingStore:
         is_protected = False
 
         # Filename gave no signal — peek inside the file for a second chance
-        if kind == "unknown":
+        # (skipped for oversized files: decompression bombs could OOM the run).
+        if kind == "unknown" and len(content) > MAX_PEEK_BYTES:
+            log.warning("attachment %r is %d bytes — too large for content peek",
+                        attachment.filename, len(content))
+        elif kind == "unknown":
             peeked, is_protected = detect_kind_from_content(
                 attachment.filename, content, password=file_password
             )
@@ -175,6 +192,7 @@ class FilingStore:
         target_dir.mkdir(parents=True, exist_ok=True)
 
         dest = target_dir / _safe_name(attachment.filename)
+        dest = _dedupe(dest, content)
         dest.write_bytes(content)
 
         return attachment.model_copy(
@@ -198,6 +216,21 @@ class FilingStore:
         path = folder / filename
         path.write_text(draft.model_dump_json(indent=2), encoding="utf-8")
         return path
+
+
+def _dedupe(dest: Path, content: bytes) -> Path:
+    """Keep re-runs idempotent but never clobber a different file.
+
+    Same name + same bytes → overwrite in place (idempotent re-ingest).
+    Same name + different bytes → write alongside as name_2.ext, name_3.ext...
+    """
+    if not dest.exists() or dest.read_bytes() == content:
+        return dest
+    for n in range(2, 100):
+        alt = dest.with_name(f"{dest.stem}_{n}{dest.suffix}")
+        if not alt.exists() or alt.read_bytes() == content:
+            return alt
+    return dest.with_name(f"{dest.stem}_overflow{dest.suffix}")
 
 
 def _safe_name(name: str) -> str:

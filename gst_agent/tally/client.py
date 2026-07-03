@@ -72,7 +72,13 @@ class TallyClient:
     # --- Data import / export --------------------------------------------
 
     def import_vouchers(self, company: str, xml_data: str) -> str:
-        """Import voucher XML data into *company*. Returns the raw Tally response."""
+        """Import voucher XML data into *company*. Returns the raw Tally response.
+
+        ``xml_data`` is client-supplied and embedded into the request envelope,
+        so it is validated first: DOCTYPE/ENTITY declarations are rejected and
+        the fragment must be well-formed XML (checked under a wrapper root).
+        """
+        _validate_voucher_xml(xml_data)
         xml = (
             "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"
             "<BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>Vouchers</REPORTNAME>"
@@ -109,6 +115,21 @@ class TallyClient:
         except httpx.HTTPError as exc:
             raise TallyError(f"Tally backup export failed: {exc}") from exc
         return resp.text
+
+
+def _validate_voucher_xml(xml_data: str) -> None:
+    """Reject client XML that could escape the envelope or smuggle entities."""
+    from xml.etree import ElementTree as ET
+
+    lowered = xml_data.lower()
+    if "<!doctype" in lowered or "<!entity" in lowered:
+        raise TallyError("voucher XML rejected: DOCTYPE/ENTITY declarations not allowed")
+    try:
+        # Fragment may have multiple roots (a list of TALLYMESSAGE elements),
+        # so well-formedness is checked under a wrapper element.
+        ET.fromstring(f"<_wrap>{xml_data}</_wrap>")
+    except ET.ParseError as exc:
+        raise TallyError(f"voucher XML rejected: not well-formed ({exc})") from exc
 
 
 def _esc(value: str) -> str:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 from ..models import Attachment, EmailMessage
@@ -83,22 +84,26 @@ class GmailMailSource:
 
     def fetch(self, query: str | None = None) -> list[FetchedEmail]:
         service = self._get_service()
-        listing = (
-            service.users()
-            .messages()
-            .list(userId="me", q=query or "")
-            .execute()
-        )
         out: list[FetchedEmail] = []
-        for ref in listing.get("messages", []):
-            full = (
+        page_token: str | None = None
+        while True:  # walk ALL result pages — one page silently drops mail
+            listing = (
                 service.users()
                 .messages()
-                .get(userId="me", id=ref["id"], format="full")
+                .list(userId="me", q=query or "", pageToken=page_token)
                 .execute()
             )
-            out.append(self._parse(service, full))
-        return out
+            for ref in listing.get("messages", []):
+                full = (
+                    service.users()
+                    .messages()
+                    .get(userId="me", id=ref["id"], format="full")
+                    .execute()
+                )
+                out.append(self._parse(service, full))
+            page_token = listing.get("nextPageToken")
+            if not page_token:
+                return out
 
     def _parse(self, service, full: dict) -> FetchedEmail:
         headers = {h["name"].lower(): h["value"] for h in full["payload"].get("headers", [])}
@@ -120,14 +125,19 @@ class GmailMailSource:
                     raw = base64.urlsafe_b64decode(att["data"])
                 else:
                     raw = base64.urlsafe_b64decode(body["data"])
+                key = filename
+                n = 2
+                while key in contents:   # two same-named attachments in one email
+                    key = f"{Path(filename).stem}_{n}{Path(filename).suffix}"
+                    n += 1
                 attachments.append(
                     Attachment(
-                        filename=filename,
+                        filename=key,
                         content_type=part.get("mimeType", "application/octet-stream"),
                         size_bytes=len(raw),
                     )
                 )
-                contents[filename] = raw
+                contents[key] = raw
             for sub in part.get("parts", []) or []:
                 walk(sub)
 

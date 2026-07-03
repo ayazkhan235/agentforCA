@@ -7,7 +7,11 @@ approved template once you have one.
 
 from __future__ import annotations
 
+import logging
+
 import httpx
+
+log = logging.getLogger("gst_agent.notify.whatsapp")
 
 
 class WhatsAppNotifier:
@@ -19,15 +23,22 @@ class WhatsAppNotifier:
     def send(self, subject: str, body: str) -> None:
         url = f"https://graph.facebook.com/v20.0/{self._phone_id}/messages"
         text = f"*{subject}*\n\n{body}"
-        for to in self._recipients:
-            httpx.post(
-                url,
-                headers={"Authorization": f"Bearer {self._token}"},
-                json={
-                    "messaging_product": "whatsapp",
-                    "to": to,
-                    "type": "text",
-                    "text": {"body": text[:4000]},
-                },
-                timeout=30.0,
-            ).raise_for_status()
+        failures = 0
+        for to in self._recipients:   # one bad number must not block the rest
+            try:
+                httpx.post(
+                    url,
+                    headers={"Authorization": f"Bearer {self._token}"},
+                    json={
+                        "messaging_product": "whatsapp",
+                        "to": to,
+                        "type": "text",
+                        "text": {"body": text[:4000]},
+                    },
+                    timeout=30.0,
+                ).raise_for_status()
+            except httpx.HTTPError as exc:
+                failures += 1
+                log.warning("WhatsApp send to %s failed: %s", to, exc)
+        if failures == len(self._recipients) and self._recipients:
+            raise RuntimeError("WhatsApp notification failed for every recipient")
