@@ -27,7 +27,6 @@ from decimal import Decimal
 from pathlib import Path
 
 from .db import Database
-from .gst.provider import GstProvider
 from .gst.taxpower_excel import TaxPowerExcelExporter
 from .ingestion.client_matcher import ClientMatcher
 from .ingestion.email_gmail import FetchedEmail, MailSource
@@ -64,18 +63,19 @@ class Orchestrator:
         files_root: str,
         mail_source: MailSource,
         tally_exporter: TallyExporter,
-        gst_provider: GstProvider,
         *,
         tally_importer=None,       # TallyImporter | MockTallyImporter | None
         reviewer: AiReviewer | None = None,
         notifier: Notifier | None = None,
         match_threshold: float = 0.80,
     ) -> None:
+        # NOTE (Option A): this pipeline has NO GSP dependency — it never talks
+        # to the GST portal. The GstProvider interface + gst/provider_gstzen.py
+        # exist solely for the dormant Option B (API) route.
         self._db = db
         self._store = FilingStore(files_root)
         self._mail = mail_source
         self._tally = tally_exporter
-        self._gsp = gst_provider
         self._importer = tally_importer   # None = Tally XML not supported in this run
         self._reviewer = reviewer
         self._notify = notifier or NullNotifier()

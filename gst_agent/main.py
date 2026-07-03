@@ -19,7 +19,6 @@ from pathlib import Path
 
 from .config import get_settings
 from .db import Database
-from .gst.provider import get_provider
 from .notify import NullNotifier
 from .orchestrator import Orchestrator
 from .review.ai_review import AiReviewer
@@ -58,18 +57,20 @@ def build_orchestrator(db: Database) -> Orchestrator:
     mail = GmailMailSource(str(s.gmail_credentials_path), str(s.gmail_token_path))
     tally_client = TallyClient(s.tally_url)
     tally = HttpTallyExporter(tally_client)
-    gsp = get_provider(s)
+    # No GSP is wired here — Option A never touches the GST portal.
+    # For Option B (API route) see gst/provider_gstzen.py and gst/provider.get_provider.
+    anthropic_key = s.anthropic_api_key.get_secret_value()
     reviewer = AiReviewer(
-        s.anthropic_api_key,
+        anthropic_key,
         classify_model=s.ai_classify_model,
         review_model=s.ai_review_model,
-    ) if s.anthropic_api_key else None
+    ) if anthropic_key else None
     notifier = _build_notifier(s)
     backup_mgr = BackupManager(str(s.backup_root))
     importer = TallyImporter(tally_client, tally, backup_mgr)
 
     return Orchestrator(
-        db, str(s.files_root), mail, tally, gsp,
+        db, str(s.files_root), mail, tally,
         tally_importer=importer,
         reviewer=reviewer, notifier=notifier,
         match_threshold=s.client_match_confidence_threshold,
@@ -81,13 +82,16 @@ def _build_notifier(s):
         from .notify.email import EmailNotifier
 
         return EmailNotifier(
-            s.smtp_host, s.smtp_port, s.smtp_user, s.smtp_password,
+            s.smtp_host, s.smtp_port, s.smtp_user,
+            s.smtp_password.get_secret_value(),
             s.smtp_from, s.notify_to,
         )
     if s.notify_channel == "whatsapp" and s.whatsapp_phone_id and s.notify_to:
         from .notify.whatsapp import WhatsAppNotifier
 
-        return WhatsAppNotifier(s.whatsapp_phone_id, s.whatsapp_token, s.notify_to)
+        return WhatsAppNotifier(
+            s.whatsapp_phone_id, s.whatsapp_token.get_secret_value(), s.notify_to
+        )
     return NullNotifier()
 
 

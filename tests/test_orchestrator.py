@@ -59,8 +59,10 @@ def _make(tmp_path, emails, sales, gstr2b=None):
     notifier = NullNotifier()
     mail = MockMailSource(emails)
     tally = MockTallyExporter({"ABC Pvt Ltd": sales})
+    # Option A: the orchestrator has no GSP dependency. A MockGstProvider is
+    # still returned so tests can assert nothing was ever filed anywhere.
     gsp = MockGstProvider(gstr2b or {})
-    orch = Orchestrator(db, str(tmp_path), mail, tally, gsp, notifier=notifier)
+    orch = Orchestrator(db, str(tmp_path), mail, tally, notifier=notifier)
     return db, orch, gsp, notifier
 
 

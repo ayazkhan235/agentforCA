@@ -109,13 +109,19 @@ class ReviewIssue(BaseModel):
 
 
 class ReturnDraft(BaseModel):
-    """A staged GSTR-1/3B ready for CA review — NOT yet filed."""
+    """A prepared GSTR-1/3B ready for the CA — NOT filed by this system.
+
+    In Option A (TaxPower route) this is serialised to the TaxPower import
+    Excel + a portal-format JSON backup. ``itc_mismatch`` and ``gsp_reference``
+    are Option-B-only fields (GSP API route, see gst/provider_gstzen.py) and
+    stay at their defaults in Option A.
+    """
 
     period: str                      # "MMYYYY", e.g. "062026"
     return_type: str = "GSTR1"
     invoices: list[Invoice] = Field(default_factory=list)
-    itc_mismatch: Decimal = Decimal("0")
-    gsp_reference: str | None = None  # id returned when staged at the GSP
+    itc_mismatch: Decimal = Decimal("0")   # Option B only — 2B reconciliation is TaxPower's job
+    gsp_reference: str | None = None       # Option B only — id returned when staged at a GSP
 
 
 class Job(BaseModel):
