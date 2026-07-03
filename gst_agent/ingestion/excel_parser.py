@@ -87,8 +87,15 @@ def parse_excel_template(path: Path) -> list[Invoice]:
 
 def _parse_row(row: tuple, col_map: dict[int, str]) -> Invoice | None:
     raw: dict[str, str] = {}
+    date_val: datetime | None = None
     for idx, field in col_map.items():
         val = row[idx] if idx < len(row) else None
+        # openpyxl hands back real datetime objects for date-formatted cells;
+        # str() would mangle them past _parse_date, silently dropping the date.
+        if field == "invoice_date" and isinstance(val, datetime):
+            date_val = val
+            raw[field] = ""
+            continue
         raw[field] = str(val).strip() if val is not None else ""
 
     invoice_no = raw.get("invoice_no", "").strip()
@@ -101,7 +108,7 @@ def _parse_row(row: tuple, col_map: dict[int, str]) -> Invoice | None:
 
     return Invoice(
         invoice_no=invoice_no,
-        invoice_date=_parse_date(raw.get("invoice_date", "")),
+        invoice_date=date_val or _parse_date(raw.get("invoice_date", "")),
         counterparty_name=raw.get("counterparty_name") or None,
         counterparty_gstin=raw.get("counterparty_gstin") or None,
         hsn=raw.get("hsn") or None,

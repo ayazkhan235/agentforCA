@@ -71,3 +71,21 @@ def test_empty_file_returns_empty(tmp_path):
     f = tmp_path / "empty.xlsx"
     wb = Workbook(); wb.active.append(["Invoice No"]); wb.save(str(f))
     assert parse_excel_template(f) == []
+
+
+def test_native_excel_date_cells_are_preserved(tmp_path):
+    """openpyxl returns datetime objects for date cells — they must not be
+    mangled through str() and silently dropped."""
+    from datetime import datetime
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Invoice No", "Date", "GSTIN", "Taxable Value", "IGST"])
+    ws.append(["INV1", datetime(2026, 6, 15), "27ABCDE1234F1Z5", 1000, 180])
+    path = tmp_path / "sales.xlsx"
+    wb.save(path)
+
+    invoices = parse_excel_template(path)
+    assert len(invoices) == 1
+    assert invoices[0].invoice_date == datetime(2026, 6, 15)
