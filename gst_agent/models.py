@@ -44,6 +44,7 @@ class Client(BaseModel):
     email_addresses: list[str] = Field(default_factory=list)
     subject_keywords: list[str] = Field(default_factory=list)
     tally_company: str | None = None  # company name as it appears in Tally
+    file_password: str | None = None  # pre-registered password for protected files
 
 
 class Attachment(BaseModel):
@@ -51,8 +52,9 @@ class Attachment(BaseModel):
     content_type: str
     size_bytes: int
     saved_path: str | None = None
-    # Best-guess document kind: sales | purchase | bank | instructions | unknown
+    # Best-guess document kind: sales | purchase | bank | instructions | notice | unknown
     kind: str = "unknown"
+    is_protected: bool = False        # True if file is password protected
 
 
 class EmailMessage(BaseModel):

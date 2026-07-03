@@ -48,6 +48,7 @@ def sync_clients(db: Database, clients_csv: Path) -> int:
                 email_addresses=emails,
                 subject_keywords=keywords,
                 tally_company=row.get("tally_company") or None,
+                file_password=row.get("file_password") or None,
             )
             db.upsert_client(client)
             count += 1

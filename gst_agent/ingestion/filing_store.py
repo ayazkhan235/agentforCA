@@ -9,29 +9,126 @@ Layout::
         _unknown/<original name>   # anything we couldn't type confidently
 
 Attachment "kind" is guessed from the filename with simple, auditable patterns.
-Anything ambiguous is kept but marked ``unknown`` and dropped in ``_unknown/`` — the
-same quarantine philosophy as client matching: keep it, flag it, never mis-file it.
+If the filename gives no signal, we peek at the file content (Excel headers / PDF
+text) for a second chance. Anything still ambiguous is kept but marked ``unknown``
+and dropped in ``_unknown/`` — the same quarantine philosophy as client matching:
+keep it, flag it, never mis-file it.
+
+Password-protected files (ported from branch claude/gsp-gstn-definitions-b7ltep):
+  Option 1 — protected + no usable password → saved to _unknown/, CA notified.
+  Option 3 — the client's pre-registered password (Client.file_password) is tried
+             before giving up.
 """
 
 from __future__ import annotations
 
+import io
+import logging
 import re
 from pathlib import Path
 
 from ..models import Attachment
 
+log = logging.getLogger("gst_agent.filing_store")
+
 _KIND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("sales", re.compile(r"sale|gstr[-_ ]?1|outward|b2b", re.I)),
-    ("purchase", re.compile(r"purchase|inward|gstr[-_ ]?2|itc", re.I)),
-    ("bank", re.compile(r"bank|statement|passbook", re.I)),
-    ("instructions", re.compile(r"instruction|note|readme|cover", re.I)),
+    ("sales", re.compile(r"sale|gstr[-_ ]?1|outward|b2b|customer|client", re.I)),
+    ("purchase", re.compile(r"purchase|inward|gstr[-_ ]?2|itc|supplier|vendor", re.I)),
+    ("bank", re.compile(r"bank|statement|passbook|debit|credit|balance", re.I)),
+    ("instructions", re.compile(r"instruction|note|readme|cover|remark", re.I)),
+    ("notice", re.compile(r"notice|demand|scn|show.cause|intimation", re.I)),
 ]
 
 
 def detect_kind(filename: str) -> str:
+    """Detect file type from filename patterns."""
     for kind, pattern in _KIND_PATTERNS:
         if pattern.search(filename):
             return kind
+    return "unknown"
+
+
+def detect_kind_from_content(
+    filename: str, content: bytes, password: str | None = None
+) -> tuple[str, bool]:
+    """Peek inside the file when filename gives no signal.
+
+    Excel: reads first-row headers and matches against known patterns.
+    PDF:   extracts first 1000 chars of text and matches against patterns.
+
+    Returns (kind, is_protected):
+      kind         — detected kind or "unknown"
+      is_protected — True if file is password protected and could not be read
+    """
+    ext = Path(filename).suffix.lower()
+
+    if ext in (".xlsx", ".xls"):
+        if is_excel_protected(content):
+            if password:
+                # Option 3: try pre-registered client password
+                log.info("trying pre-registered password for %r", filename)
+                kind = _peek_excel(content, password=password)
+                if kind != "unknown":
+                    return kind, False      # unlocked successfully
+            # Option 1: password protected, can't read
+            log.warning("file %r is password protected — saved to _unknown", filename)
+            return "unknown", True
+
+        return _peek_excel(content), False
+
+    if ext == ".pdf":
+        return _peek_pdf(content), False
+
+    return "unknown", False
+
+
+def is_excel_protected(content: bytes) -> bool:
+    """Return True if the Excel file is password protected."""
+    # .xlsx files are zip archives — if encrypted they start with a CFBF magic header
+    # instead of the PK zip header.
+    return content[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
+def _peek_excel(content: bytes, password: str | None = None) -> str:
+    """Read first-row headers from an Excel file and classify.
+
+    If ``password`` is provided, tries to unlock the file first.
+    """
+    try:
+        import openpyxl
+
+        load_kwargs: dict = {"read_only": True, "data_only": True}
+        if password:
+            load_kwargs["password"] = password
+
+        wb = openpyxl.load_workbook(io.BytesIO(content), **load_kwargs)
+        ws = wb.active
+        first_row = " ".join(
+            str(cell.value or "") for cell in next(ws.iter_rows(max_row=1))
+        )
+        wb.close()
+        log.debug("Excel content peek: %r", first_row[:120])
+        for kind, pattern in _KIND_PATTERNS:
+            if pattern.search(first_row):
+                return kind
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Excel peek failed: %s", exc)
+    return "unknown"
+
+
+def _peek_pdf(content: bytes) -> str:
+    """Extract text from first page of PDF and classify."""
+    try:
+        import pypdf  # optional dep — skip gracefully if absent
+        reader = pypdf.PdfReader(io.BytesIO(content))
+        text = reader.pages[0].extract_text() or "" if reader.pages else ""
+        text = text[:1000]
+        log.debug("PDF content peek: %r", text[:120])
+        for kind, pattern in _KIND_PATTERNS:
+            if pattern.search(text):
+                return kind
+    except Exception as exc:  # noqa: BLE001
+        log.debug("PDF peek failed (pypdf missing or unreadable): %s", exc)
     return "unknown"
 
 
@@ -43,10 +140,36 @@ class FilingStore:
         return self.root / client_code / period
 
     def save_attachment(
-        self, client_code: str, period: str, attachment: Attachment, content: bytes
+        self,
+        client_code: str,
+        period: str,
+        attachment: Attachment,
+        content: bytes,
+        file_password: str | None = None,
     ) -> Attachment:
-        """Write ``content`` to the client's folder and return an updated Attachment."""
+        """Write ``content`` to the client's folder and return an updated Attachment.
+
+        ``file_password`` is the client's pre-registered password (Option 3).
+        If the file is protected and no password works, it lands in _unknown/
+        and is_protected=True is set on the returned Attachment (Option 1).
+        """
         kind = detect_kind(attachment.filename)
+        is_protected = False
+
+        # Filename gave no signal — peek inside the file for a second chance
+        if kind == "unknown":
+            peeked, is_protected = detect_kind_from_content(
+                attachment.filename, content, password=file_password
+            )
+            if peeked != "unknown":
+                log.info("content peek resolved %r → %s", attachment.filename, peeked)
+                kind = peeked
+            elif is_protected:
+                log.warning(
+                    "PROTECTED FILE: %r for client %s — saved to _unknown, CA notified",
+                    attachment.filename, client_code,
+                )
+
         base = self.folder_for(client_code, period)
         target_dir = base if kind != "unknown" else base / "_unknown"
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -59,6 +182,7 @@ class FilingStore:
                 "kind": kind,
                 "saved_path": str(dest),
                 "size_bytes": len(content),
+                "is_protected": is_protected,
             }
         )
 

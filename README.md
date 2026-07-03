@@ -1,96 +1,126 @@
-# Virtual GST Executive
+# GST Agent — Virtual GST Executive for a CA Firm
 
-API-first GST-filing automation for a CA firm. It reads client emails, exports GST
-reports from **TallyPrime** over its HTTP-XML gateway, reconciles against **GSTR-2B**
-via a **GSP (GST Suvidha Provider) API**, runs deterministic validation plus a
-Claude-assisted exception summary, and stops for **CA approval before filing**.
-
-No UI screen-clicking: every integration is an API. Nothing files automatically — the
-pipeline hard-stops at `AWAITING_APPROVAL` until a CA approves in the dashboard.
-
-## Why API-first
-
-| Step | How |
-|------|-----|
-| Email | Gmail API (read-only) |
-| Tally | HTTP-XML gateway on port 9000 (no PyAutoGUI) |
-| GST filing / GSTR-2B | GSP REST API behind a swappable `GstProvider` interface |
-| AI review | Anthropic Claude API (advisory only; rules engine is authoritative) |
-| Notify | Email (SMTP) or WhatsApp Business API |
-
-The whole thing runs as a **local service on a Windows PC inside the firm's LAN** (it
-must, to reach Tally on the network). Sensitive data stays on-premise.
-
-## Architecture
+Automates the monthly GSTR-1 preparation pipeline end-to-end, stopping exactly
+where the law requires a human: the CA imports the prepared file into
+**TaxPower GST**, which fetches GSTR-2B, reconciles, and files with DSC/EVC.
 
 ```
-Gmail API ─► ingest (match client, file attachments)
-          ─► Tally HTTP-XML ─► export GSTR-1
-          ─► GSP API        ─► fetch GSTR-2B
-          ─► rules + Claude ─► exception report
-          ─► GSP stage      ─► AWAITING_APPROVAL  ◄── hard stop
-          ─► CA clicks Approve ─► GSP file ─► notify
+Client emails ─► Gmail fetch ─► match to client ─► save attachments
+             ─► detect format (GSTR-1 JSON / Tally XML / Excel)
+             ─► extract invoices ─► pre-validate (GSTIN, duplicates, negatives)
+             ─► write TaxPower-importable Excel + portal JSON backup
+             ─► email the CA: "ready — import into TaxPower"
+
+CA (per client, ~3–5 min): TaxPower → Import Excel → review 2B reconciliation
+                           → sign with DSC/EVC → file. Done.
 ```
 
-Modules: `ingestion/`, `tally/`, `gst/`, `review/`, `notify/`, `orchestrator.py`,
-`dashboard/`. Each external integration sits behind an interface with a mock, so the
-whole pipeline runs offline for development and CI.
+**Design stance (Option A):** this system never touches the GST portal and never
+fetches GSTR-2B — TaxPower does both with its own portal credentials. A dormant
+GSTzen adapter (`gst_agent/gst/provider_gstzen.py`) exists for the API route
+(Option B) if the firm ever wants early ITC-mismatch alerts; see that file's
+header for the cost trade-off and activation steps.
 
-## Setup
+The whole thing runs as a **local service on a Windows PC inside the firm's LAN**
+(it must, to reach Tally on port 9000). Sensitive data stays on-premise. No
+dashboard, no approval buttons — plain email notifications only.
+
+---
+
+## Quick start
 
 ```bash
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env        # then fill in credentials
+cp .env.example .env          # fill in Gmail/SMTP settings
+
+python -m gst_agent.main ingest  --period 062026   # fetch mail, file attachments
+python -m gst_agent.main process --period 062026   # extract → validate → Excel + notify
 ```
 
-Key `.env` choices:
-- `GSP_PROVIDER=mock` (default) runs offline; set to a real GSP once licensed.
-- `GSP_SANDBOX=true` — keep this until go-live; it points filing at the GSP sandbox.
-- Leave `ANTHROPIC_API_KEY` blank to run without AI (emails then fall back to
-  deterministic matching + quarantine).
+`run.bat` wraps both commands for Windows Task Scheduler (run on the 5th of
+each month). Client roster lives in `clients.csv` (edited in Excel, synced to
+the DB every run); unmatched sender addresses are mapped in `sender_map.csv`.
 
-## Run
+### clients.csv columns
 
-```bash
-python -m gst_agent.main ingest    --period 062026   # fetch mail, file, queue jobs
-python -m gst_agent.main process   --period 062026   # export + reconcile + stage
-python -m gst_agent.main dashboard                    # review UI at http://127.0.0.1:8000
+| column | example | notes |
+|---|---|---|
+| code | `ABC` | short internal ID (folders, job IDs) |
+| name | `ABC Pvt Ltd` | display name |
+| gstin | `27ABCDE1234F1Z5` | |
+| email | `a@abc.in;b@abc.in` | semicolon-separated |
+| keywords | `abc,gst june` | optional subject-line match |
+| tally_company | `ABC Pvt Ltd` | exact TallyPrime company name |
+| file_password | `abc123` | optional — tried on password-protected attachments |
+
+### Job lifecycle
+
+```
+RECEIVED → TALLY_EXPORTED → RECONCILED → DONE      (Excel written, CA notified)
+                                       ↘ BLOCKED   (data errors — fix in Tally, auto-retries next run)
+                          → FAILED                 (unexpected crash, error stored on job)
 ```
 
-In the dashboard the CA reviews each job's exceptions and clicks **Approve & File**
-(disabled while any ERROR-severity issue is unresolved). Emails that couldn't be
-matched to a client appear under **Unmatched Emails** for one-click assignment — the
-sender is then remembered for next month.
+### Runtime layout
 
-## Email → client matching (accuracy)
+```
+client_files/<CODE>/<MMYYYY>/
+    gstr1.json / export.xml / Sales.xlsx   ← client's original attachment
+    <CODE>_GSTR1_<MMYYYY>.xlsx             ← TaxPower import file (the deliverable)
+    GSTR1_<MMYYYY>.json                    ← portal-format backup
+    _unknown/                              ← unclassifiable / password-protected files
+backups/<CODE>/<MMYYYY>.xml                ← rolling 3-month Tally backups
+gst_agent.db                               ← SQLite: clients, jobs, quarantine
+```
 
-Matching never guesses silently:
-1. deterministic signals first (learned sender, sender address, GSTIN in body, subject
-   keyword) — effectively 100% when they fire;
-2. Claude fallback for ambiguous mail, with a confidence gate;
-3. anything below the threshold is **quarantined** for manual assignment, not filed.
+## Email → client matching (never guesses silently)
+
+1. Deterministic signals first — learned sender, sender address, GSTIN in body,
+   subject keyword.
+2. Claude fallback for ambiguous mail, behind a confidence gate
+   (leave `ANTHROPIC_API_KEY` blank to run without AI).
+3. Anything below threshold is **quarantined** and the CA is emailed once with
+   the exact `sender_map.csv` row to add.
+
+Password-protected attachments: the client's pre-registered `file_password` is
+tried first; if it fails the file lands in `_unknown/` and the CA is notified.
 
 ## Testing
 
 ```bash
-pytest
+pytest        # fully offline — mock mail / Tally / GSP
 ```
 
-The suite runs fully offline (mock mail / Tally / GSP) and covers the matcher's
-confidence gate, the validation rules, persistence, Tally XML parsing, and the
-end-to-end approval-gate flow (including that nothing files before approval).
+---
 
-## Status & next steps
+## Branch consolidation record
 
-Phases 0–1 (foundations + ingestion) and the offline end-to-end skeleton are complete
-and tested. Before go-live:
-- License a GSP and add `gst/gsp_<vendor>.py` implementing `GstProvider`;
-- Validate the Tally GSTR-1 XML schema against a live TallyPrime (Phase 2 integration);
-- Confirm email platform (Gmail vs Outlook) and notification channel.
+All development was consolidated into this branch on 2026-07-03. Old-branch
+HEAD SHAs are kept so anything can be recovered from GitHub by commit ID:
+
+| branch | HEAD | status |
+|---|---|---|
+| `claude/built-features-overview-ocp72k` | `68d803d` | **MERGED — DONE.** Became the trunk: multi-format ingestion, staging Tally import, rolling backup, CSV config, full test suite. |
+| `claude/gsp-gstn-definitions-b7ltep` | `37d790b` | **PORTED — DONE.** Password-protected file handling + content-peek classifier moved into `filing_store.py` / `models.py` / `orchestrator.py`. Its `CLAUDE.md` (461-line phase roadmap) was NOT ported — it predates Option A and is superseded by this README. |
+| `claude/file-changes-work-items-b0u5lt` (scaffold lineage) | `8453e4b` | **SUPERSEDED — DONE.** Option A refactor re-applied on the feature trunk; GSTzen adapter carried over to `gst/provider_gstzen.py`. |
+| `claude/code-review-suggestions-0ypcnl` | `6f40df3` | **NOT MERGED — noted for future review.** Older lineage, superseded by the trunk pipeline. Worth mining later: richer `tally/exports.py` (company-existence check, sales+purchase collections, live ITC check), CLI ops commands (`approve/assign/quarantine/jobs`), `tests/test_email_gmail.py`, `tests/test_gsp_gstzen.py`, and an alternative GSTZen adapter with OTP flow + sandbox guard (`2e7e03a`). |
+| `claude/intelligent-cori-it0cn5` | `882c30b` | **ANCESTOR — DONE.** The original scaffold; fully contained in this branch's history. |
+
+## Remaining before first production run
+
+1. Gmail OAuth: generate `token.json` once on the CA's machine
+2. Fill `clients.csv` with real clients; seed `sender_map.csv`
+3. Register `run.bat` in Windows Task Scheduler (5th of each month)
+4. One manual `--period` run per client to verify end-to-end
+5. Confirm TaxPower's Excel import accepts the generated column layout
+   (`gst_agent/gst/taxpower_excel.py` — adjust headers there if TaxPower
+   expects different names)
 
 ## Guardrails
 
-- Human-in-the-loop is enforced in code — no path auto-files.
+- This system never files — the CA signs and files inside TaxPower.
 - Idempotent + resumable — re-running a period updates the same job.
+- Tally XML imports go through a staging company first; the real company is
+  backed up before any import touches it.
 - The LLM never decides tax liability; the deterministic rules engine does.

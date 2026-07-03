@@ -119,6 +119,9 @@ class Orchestrator:
         if match.confidence >= 0.95:
             self._db.remember_sender(email.sender, client_code)
 
+        client = self._db.get_client(client_code)
+        file_password = client.file_password if client else None
+
         job_id = f"{client_code}:{period}"
         job = self._db.get_job(job_id) or Job(
             id=job_id, client_code=client_code, period=period
@@ -127,15 +130,38 @@ class Orchestrator:
         job.folder = str(folder)
 
         saved: list[Attachment] = []
+        protected_files: list[str] = []
+
         for att in email.attachments:
             content = fetched.contents.get(att.filename)
             if content is None:
                 continue
-            saved.append(self._store.save_attachment(client_code, period, att, content))
+            filed = self._store.save_attachment(
+                client_code, period, att, content, file_password=file_password
+            )
+            saved.append(filed)
+            if filed.is_protected:
+                protected_files.append(att.filename)
+
+        # Protected files could not be classified — tell the CA what to do.
+        if protected_files:
+            self._safe_notify(
+                self._notify.send,
+                f"Password protected file(s) — {client_code} {period}",
+                f"The following file(s) from {client_code} are password protected "
+                f"and could not be classified:\n\n"
+                + "\n".join(f"  • {f}" for f in protected_files)
+                + "\n\nThey have been saved in the _unknown/ folder.\n"
+                "Please either:\n"
+                "  1. Ask the client to resend without password, OR\n"
+                "  2. Register the client's file password in clients.csv "
+                "(file_password column).",
+            )
 
         job.status = JobStatus.RECEIVED
         self._db.save_job(job)
-        log.info("filed %d attachment(s) for %s", len(saved), job_id)
+        log.info("filed %d attachment(s) for %s (%d protected)",
+                 len(saved), job_id, len(protected_files))
         return job
 
     # --- Phase 2: extract invoices, reconcile, save, notify --------------

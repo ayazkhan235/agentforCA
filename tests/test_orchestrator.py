@@ -157,3 +157,25 @@ def test_unmatched_email_notified_only_once_across_runs(tmp_path):
     orch.ingest("062026")
     orch.ingest("062026")   # same email appears again (simulates next scheduled run)
     assert len(notifier.sent) == 1
+
+
+def test_protected_attachment_lands_in_unknown_and_notifies(tmp_path):
+    """Ported from claude/gsp-gstn-definitions-b7ltep: password-protected file →
+    _unknown/ + is_protected notification; job still created (RECEIVED)."""
+    # CFBF magic header = encrypted Excel
+    protected = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64
+    msg = EmailMessage(
+        message_id="m2", sender="accounts@abc.co.in", subject="June GST data",
+        attachments=[Attachment(filename="data.xlsx",
+                                content_type="application/vnd.ms-excel",
+                                size_bytes=len(protected))],
+    )
+    fetched = FetchedEmail(message=msg, contents={"data.xlsx": protected})
+    db, orch, _, notifier = _make(tmp_path, [fetched], [])
+
+    jobs = orch.ingest("062026")
+    assert len(jobs) == 1 and jobs[0].status is JobStatus.RECEIVED
+    assert (tmp_path / "ABC" / "062026" / "_unknown" / "data.xlsx").exists()
+
+    subjects = [s for s, _ in notifier.sent]
+    assert any("protected" in s.lower() for s in subjects)
