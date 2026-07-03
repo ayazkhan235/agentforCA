@@ -112,7 +112,10 @@ connection; **not** concurrency-safe — the batch runs single-threaded.
 - **`MockMailSource`** — canned list, for tests.
 - **`GmailMailSource(credentials_path, token_path)`** — Gmail API, read-only
   scope; runs the OAuth flow on first use (writes `token.json`), then fetches
-  messages matching `GMAIL_QUERY` and downloads attachment bytes.
+  messages matching `GMAIL_QUERY` and downloads attachment bytes. `fetch`
+  walks **all** result pages via `nextPageToken` (a single page would silently
+  drop mail past ~100 messages). Two same-named attachments within one email
+  are suffixed (`name_2.ext`) so neither is lost.
 
 **`client_matcher.py`**
 - **`ClientMatcher(clients, *, threshold, learned_lookup, ai_classify).match(email)`**
@@ -127,7 +130,9 @@ connection; **not** concurrency-safe — the batch runs single-threaded.
 **`csv_loader.py`**
 - **`sync_clients(db, clients_csv)`** — upserts every `clients.csv` row into
   the DB (semicolon-split emails, comma-split keywords, optional
-  `file_password`). Runs at the start of every CLI invocation.
+  `file_password`). Runs at the start of every CLI invocation. A malformed row
+  (missing code/name/gstin) is skipped with an ERROR log naming the line
+  number — one bad row never aborts the monthly run.
 - **`sync_sender_map(db, sender_map_csv)`** — loads the CA's manual
   sender→client fixes; this is how quarantined senders get resolved.
 
@@ -143,9 +148,15 @@ connection; **not** concurrency-safe — the batch runs single-threaded.
   degrades to `"unknown"`, never raises.
 - **`FilingStore(files_root)`**
   - **`folder_for(client_code, period)`** — `<root>/<CODE>/<MMYYYY>/`.
+    Validates `client_code` (`[A-Za-z0-9_-]+`) and `period` (MMYYYY, month
+    01–12) so a bad clients.csv value can never escape `files_root`.
   - **`save_attachment(..., file_password)`** — classify (filename, then
     content-peek), write to the folder (`_unknown/` when unclassifiable),
-    return the updated `Attachment`.
+    return the updated `Attachment`. The content-peek is skipped for files
+    over `MAX_PEEK_BYTES` (30 MB) — decompression-bomb guard. Writes are
+    collision-safe via `_dedupe`: identical bytes overwrite in place
+    (idempotent re-runs), different bytes with the same name are written as
+    `name_2.ext` instead of clobbering.
   - **`save_return_file(client_code, period, draft)`** — writes
     `GSTR1_<period>.json` (portal-format backup).
 - **`_safe_name(name)`** — strips directories/odd characters from attachment
@@ -168,7 +179,9 @@ connection; **not** concurrency-safe — the batch runs single-threaded.
 **`excel_parser.py`**
 - **`parse_excel_template(path)`** — reads the standard client template
   (`scripts/generate_client_template.py` produces it), maps header names to
-  fields, one Invoice per data row. Tolerant of column order.
+  fields, one Invoice per data row. Tolerant of column order. Native Excel
+  date cells (openpyxl returns real `datetime` objects) are passed through
+  directly — string-formatted dates go through `_parse_date`'s format list.
 
 ### `tally/`
 
@@ -177,7 +190,11 @@ connection; **not** concurrency-safe — the batch runs single-threaded.
   HTTP gateway (port 9000); wraps network errors in **`TallyError`**.
 - **`send(xml)`**, plus TDL envelope builders **`create_company`**,
   **`delete_company`**, **`import_vouchers`**, **`export_company_xml`** —
-  the primitives the importer composes.
+  the primitives the importer composes. Company names are XML-escaped, and
+  `import_vouchers` runs **`_validate_voucher_xml`** on the client-supplied
+  fragment first: DOCTYPE/ENTITY declarations are rejected and the fragment
+  must be well-formed (checked under a wrapper root) — it cannot break out of
+  the request envelope.
 
 **`exports.py`** — request building + response parsing
 - **`TallyExporter`** (Protocol) — `export_gstr1(company, period)`.
@@ -251,7 +268,9 @@ connection; **not** concurrency-safe — the batch runs single-threaded.
   with 2 s/8 s backoff. Exhausted retries raise; the orchestrator's
   `_safe_notify` catches and logs.
 - **`whatsapp.py` → `WhatsAppNotifier`** — Meta WhatsApp Cloud API text
-  message per recipient. Implemented, untested against a real account.
+  message per recipient. Failures are isolated per recipient (one bad number
+  doesn't block the rest); raises only when every recipient fails.
+  Implemented, untested against a real account.
 
 ### `main.py` — CLI + composition root
 - **`_current_period()`** — previous calendar month as MMYYYY (the default when
@@ -263,6 +282,7 @@ connection; **not** concurrency-safe — the batch runs single-threaded.
 - **`_build_notifier(s)`** — email if SMTP configured, WhatsApp if configured,
   else `NullNotifier`.
 - **`main()`** — argparse: `ingest [--period]`, `process [--period] [--client]`.
+  `--period` is validated (MMYYYY, month 01–12) before any work happens.
 
 ### `scripts/`
 - **`generate_client_template.py`** — produces `client_template.xlsx`, the
@@ -285,12 +305,14 @@ connection; **not** concurrency-safe — the batch runs single-threaded.
 
 ## Testing
 
-`pytest` — 75 tests, fully offline. Map: `test_orchestrator` (end-to-end on
+`pytest` — 85 tests, fully offline. Map: `test_orchestrator` (end-to-end on
 mocks incl. protected-file path), `test_client_matcher` (confidence gate),
 `test_rules`/`test_review`, `test_file_detector` (incl. self-output skip),
-`test_excel_parser`, `test_gstr1_json_parser`, `test_importer` (staging
-safety), `test_backup` (3-month pruning), `test_csv_loader`, `test_db`,
-`test_tally_and_store`.
+`test_excel_parser` (incl. native date cells), `test_gstr1_json_parser`,
+`test_importer` (staging safety), `test_backup` (3-month pruning),
+`test_csv_loader`, `test_db`, `test_tally_and_store`,
+`test_security_hardening` (XML injection guards, path validation,
+collision-safe writes, CSV row skipping).
 
 Conventions: mocks live next to their interfaces (`Mock*` classes), money is
 `Decimal`, all module boundaries are `Protocol`s, and each module's docstring

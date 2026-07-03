@@ -120,6 +120,18 @@ HEAD SHAs are kept so anything can be recovered from GitHub by commit ID:
    (`gst_agent/gst/taxpower_excel.py` — adjust headers there if TaxPower
    expects different names)
 
+## Security posture
+
+- Client-supplied Tally XML is validated (no DOCTYPE/ENTITY, must be
+  well-formed) before it is embedded in any request to Tally.
+- Attachment filenames are sanitised; client codes and periods are validated
+  so nothing can write outside `client_files/`.
+- Content-peek is capped at 30 MB (decompression-bomb guard).
+- Secrets in `.env` are typed `SecretStr` — masked in logs and `repr()`.
+- `file_password` values in `clients.csv` are necessarily plaintext — keep the
+  project folder readable only by the CA's Windows account.
+- All SQL is parameterised; the DB, files and backups never leave the machine.
+
 ## Guardrails
 
 - This system never files — the CA signs and files inside TaxPower.
