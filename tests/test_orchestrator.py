@@ -7,6 +7,7 @@ New contract:
   unmatched email → quarantined + unmatched notification sent (only once per email)
 """
 
+import json
 from decimal import Decimal
 from pathlib import Path
 
@@ -32,6 +33,23 @@ def _clean_invoice(**kw) -> Invoice:
     return Invoice(**base)
 
 
+def _gstr1_json_bytes(invoices: list[Invoice]) -> bytes:
+    """Serialise invoices to the flat 'invoices' GSTR-1 JSON format."""
+    flat = [
+        {
+            "invoice_no": inv.invoice_no,
+            "gstin": inv.counterparty_gstin,
+            "taxable_value": float(inv.taxable_value),
+            "igst": float(inv.igst),
+            "cgst": float(inv.cgst),
+            "sgst": float(inv.sgst),
+            "supply_type": inv.supply_type or "b2b",
+        }
+        for inv in invoices
+    ]
+    return json.dumps({"invoices": flat}).encode()
+
+
 def _make(tmp_path, emails, sales, gstr2b=None):
     db = Database(":memory:")
     db.upsert_client(
@@ -46,20 +64,27 @@ def _make(tmp_path, emails, sales, gstr2b=None):
     return db, orch, gsp, notifier
 
 
-def _email_from_abc():
+def _email_from_abc(sales: list[Invoice] | None = None) -> FetchedEmail:
+    """Build a FetchedEmail with a real GSTR-1 JSON attachment."""
+    if sales is None:
+        sales = [_clean_invoice()]
+    content = _gstr1_json_bytes(sales)
+    filename = "gstr1.json"
     msg = EmailMessage(
         message_id="m1", sender="accounts@abc.co.in", subject="June GST data",
-        attachments=[Attachment(filename="Sales.xlsx", content_type="x", size_bytes=3)],
+        attachments=[Attachment(filename=filename, content_type="application/json",
+                                size_bytes=len(content))],
     )
-    return FetchedEmail(message=msg, contents={"Sales.xlsx": b"xls"})
+    return FetchedEmail(message=msg, contents={filename: content})
 
 
 def test_happy_path_saves_file_and_notifies(tmp_path):
-    db, orch, gsp, notifier = _make(tmp_path, [_email_from_abc()], [_clean_invoice()])
+    inv = _clean_invoice()
+    db, orch, gsp, notifier = _make(tmp_path, [_email_from_abc([inv])], [inv])
 
     jobs = orch.ingest("062026")
     assert len(jobs) == 1 and jobs[0].status is JobStatus.RECEIVED
-    assert (tmp_path / "ABC" / "062026" / "Sales.xlsx").exists()
+    assert (tmp_path / "ABC" / "062026" / "gstr1.json").exists()
 
     job = orch.process_job("ABC:062026")
     assert job.status is JobStatus.DONE
@@ -80,7 +105,7 @@ def test_happy_path_saves_file_and_notifies(tmp_path):
 
 def test_blocking_issue_sends_blocked_notification_and_does_not_file(tmp_path):
     bad = _clean_invoice(counterparty_gstin=None)   # MISSING_GSTIN → ERROR
-    db, orch, gsp, notifier = _make(tmp_path, [_email_from_abc()], [bad])
+    db, orch, gsp, notifier = _make(tmp_path, [_email_from_abc([bad])], [bad])
     orch.ingest("062026")
 
     job = orch.process_job("ABC:062026")

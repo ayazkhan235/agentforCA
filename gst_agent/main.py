@@ -52,9 +52,12 @@ def build_orchestrator(db: Database) -> Orchestrator:
     s = get_settings()
 
     from .ingestion.email_gmail import GmailMailSource
+    from .tally.backup import BackupManager
+    from .tally.importer import TallyImporter
 
     mail = GmailMailSource(str(s.gmail_credentials_path), str(s.gmail_token_path))
-    tally = HttpTallyExporter(TallyClient(s.tally_url))
+    tally_client = TallyClient(s.tally_url)
+    tally = HttpTallyExporter(tally_client)
     gsp = get_provider(s)
     reviewer = AiReviewer(
         s.anthropic_api_key,
@@ -62,9 +65,12 @@ def build_orchestrator(db: Database) -> Orchestrator:
         review_model=s.ai_review_model,
     ) if s.anthropic_api_key else None
     notifier = _build_notifier(s)
+    backup_mgr = BackupManager(str(s.backup_root))
+    importer = TallyImporter(tally_client, tally, backup_mgr)
 
     return Orchestrator(
         db, str(s.files_root), mail, tally, gsp,
+        tally_importer=importer,
         reviewer=reviewer, notifier=notifier,
         match_threshold=s.client_match_confidence_threshold,
     )

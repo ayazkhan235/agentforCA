@@ -1,15 +1,19 @@
-"""The per-client pipeline: ingest → export → reconcile → save file → notify CA.
+"""The per-client pipeline: ingest → detect format → extract invoices → reconcile → notify.
 
 Flow (per client, per period)::
 
-    ingest ─► RECEIVED ─► process_job ─► TALLY_EXPORTED ─► RECONCILED ─►
-    DONE (file saved, CA notified)
-    BLOCKED (blocking errors, CA notified to fix Tally data)
+    ingest ─► RECEIVED (attachment saved to folder)
+           ─► process_job:
+                detect file format
+                ├─ GSTR-1 JSON  → read directly
+                ├─ Tally XML    → staging validate → backup → import real company
+                ├─ Excel        → parse standard template
+                └─ unknown      → notify CA, skip
+           ─► RECONCILED ─► DONE / BLOCKED
+           ─► Notification email sent, CA files manually on GST portal
 
-No approval gate — the CA receives a plain notification email and manually
-uploads the ready-to-file JSON to the GST portal to sign and submit.
-Every step is idempotent: re-running ingest / process_job for the same
-client+period updates the same job rather than duplicating work.
+No approval gate. CA receives a plain email and uploads the ready-to-file JSON.
+Every step is idempotent: re-running for the same client+period updates the same job.
 """
 
 from __future__ import annotations
@@ -23,18 +27,27 @@ from .db import Database
 from .gst.provider import GstProvider
 from .ingestion.client_matcher import ClientMatcher
 from .ingestion.email_gmail import FetchedEmail, MailSource
+from .ingestion.excel_parser import parse_excel_template
+from .ingestion.file_detector import (
+    FORMAT_EXCEL,
+    FORMAT_GSTR1_JSON,
+    FORMAT_TALLY_XML,
+    pick_best_file,
+)
 from .ingestion.filing_store import FilingStore
-from .models import Attachment, Job, JobStatus, ReturnDraft
+from .ingestion.gstr1_json_parser import parse_gstr1_json
+from .models import Attachment, Invoice, Job, JobStatus, ReturnDraft
 from .notify import Notifier, NullNotifier
 from .review import report
 from .review.ai_review import AiReviewer
 from .tally.exports import TallyExporter
+from .tally.importer import MockTallyImporter, TallyImporter, ValidationError
 
 log = logging.getLogger("gst_agent.orchestrator")
 
 
 def _format_period(period: str) -> str:
-    """Convert MMYYYY to 'Month YYYY', e.g. '062026' → 'June 2026'."""
+    """Convert MMYYYY → 'Month YYYY', e.g. '062026' → 'June 2026'."""
     mm = int(period[:2])
     yyyy = period[2:]
     return f"{calendar.month_name[mm]} {yyyy}"
@@ -49,6 +62,7 @@ class Orchestrator:
         tally_exporter: TallyExporter,
         gst_provider: GstProvider,
         *,
+        tally_importer=None,       # TallyImporter | MockTallyImporter | None
         reviewer: AiReviewer | None = None,
         notifier: Notifier | None = None,
         match_threshold: float = 0.80,
@@ -58,6 +72,7 @@ class Orchestrator:
         self._mail = mail_source
         self._tally = tally_exporter
         self._gsp = gst_provider
+        self._importer = tally_importer   # None = Tally XML not supported in this run
         self._reviewer = reviewer
         self._notify = notifier or NullNotifier()
         self._match_threshold = match_threshold
@@ -119,7 +134,7 @@ class Orchestrator:
         log.info("filed %d attachment(s) for %s", len(saved), job_id)
         return job
 
-    # --- Phase 2: export, reconcile, save file, notify ------------------
+    # --- Phase 2: extract invoices, reconcile, save, notify --------------
     def process_job(self, job_id: str) -> Job:
         job = self._require_job(job_id)
         client = self._db.get_client(job.client_code)
@@ -127,8 +142,16 @@ class Orchestrator:
             return self._fail(job, f"unknown client {job.client_code}")
 
         try:
-            company = client.tally_company or client.name
-            sales = self._tally.export_gstr1(company, job.period)
+            sales, source_fmt = self._extract_invoices(job, client)
+            if sales is None:
+                # Notified inside _extract_invoices; mark failed.
+                return self._fail(job, "no processable file found in client folder")
+
+            log.info(
+                "extracted %d invoice(s) from %s for %s (source: %s)",
+                len(sales), job.client_code, job.period, source_fmt,
+            )
+
             job.status = JobStatus.TALLY_EXPORTED
             self._db.save_job(job)
 
@@ -147,6 +170,16 @@ class Orchestrator:
             job.status = JobStatus.RECONCILED
             self._db.save_job(job)
 
+        except ValidationError as exc:
+            # Staging validation failed — real Tally untouched.
+            self._notify.send(
+                f"GSTR-1 IMPORT FAILED — {client.name}, {_format_period(job.period)}",
+                f"Tally XML import failed validation:\n{exc}\n\n"
+                "The client's data has NOT been imported into your Tally. "
+                "Ask the client to re-export from a clean period.",
+            )
+            return self._fail(job, str(exc))
+
         except Exception as exc:  # noqa: BLE001
             return self._fail(job, f"{type(exc).__name__}: {exc}")
 
@@ -160,6 +193,61 @@ class Orchestrator:
             self._notify_ready(client, job, return_path, sales)
 
         return job
+
+    # --- Invoice extraction (multi-format) --------------------------------
+    def _extract_invoices(
+        self, job: Job, client
+    ) -> tuple[list[Invoice] | None, str]:
+        """Detect the best file in the client folder and extract invoices from it.
+
+        Returns (invoices, format_name) or (None, "") if nothing processable found.
+        """
+        folder = Path(job.folder) if job.folder else self._store.folder_for(
+            job.client_code, job.period
+        )
+
+        if not folder.exists():
+            self._notify.send(
+                f"No files found — {client.name}, {_format_period(job.period)}",
+                f"No attachment was found in: {folder}\n"
+                "Check that the client's email was ingested correctly.",
+            )
+            return None, ""
+
+        best = pick_best_file(folder)
+        if best is None:
+            self._notify.send(
+                f"Unreadable file — {client.name}, {_format_period(job.period)}",
+                f"A file was received but its format cannot be processed automatically.\n"
+                f"Folder: {folder}\n\n"
+                "Supported formats: GSTR-1 JSON, Tally XML, Excel (.xlsx).\n"
+                "Please process this client manually.",
+            )
+            return None, ""
+
+        path, fmt = best
+        log.info("processing %s as %s", path.name, fmt)
+
+        if fmt == FORMAT_GSTR1_JSON:
+            return parse_gstr1_json(path), "GSTR-1 JSON"
+
+        if fmt == FORMAT_EXCEL:
+            return parse_excel_template(path), "Excel"
+
+        if fmt == FORMAT_TALLY_XML:
+            if self._importer is None:
+                # Tally importer not wired (e.g., offline / mock run).
+                log.warning("Tally XML received but importer not configured; parsing XML directly")
+                from .tally.exports import parse_invoices
+                return parse_invoices(path.read_text(encoding="utf-8")), "Tally XML (direct)"
+            xml_data = path.read_text(encoding="utf-8")
+            tally_company = client.tally_company or client.name
+            invoices = self._importer.import_xml(
+                job.client_code, tally_company, xml_data, job.period
+            )
+            return invoices, "Tally XML"
+
+        return None, ""
 
     # --- Notification helpers -------------------------------------------
     def _notify_ready(self, client, job: Job, file_path: Path, sales: list) -> None:

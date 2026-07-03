@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     # --- Storage ---
     db_path: Path = Field(default=Path("data/gst_agent.sqlite3"), alias="GST_AGENT_DB_PATH")
     files_root: Path = Field(default=Path("client_files"), alias="GST_AGENT_FILES_ROOT")
+    backup_root: Path = Field(default=Path("backups"), alias="GST_AGENT_BACKUP_ROOT")
 
     # --- Gmail ---
     gmail_credentials_path: Path = Field(default=Path("credentials.json"), alias="GMAIL_CREDENTIALS_PATH")
