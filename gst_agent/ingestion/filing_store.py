@@ -62,6 +62,19 @@ class FilingStore:
             }
         )
 
+    def save_return_file(self, client_code: str, period: str, draft) -> Path:
+        """Serialise a ReturnDraft to JSON and write it to the client's period folder.
+
+        Returns the absolute Path of the written file, e.g.:
+            <files_root>/SHARMA_TEX/062026/GSTR1_062026.json
+        """
+        folder = self.folder_for(client_code, period)
+        folder.mkdir(parents=True, exist_ok=True)
+        filename = f"{draft.return_type}_{period}.json"
+        path = folder / filename
+        path.write_text(draft.model_dump_json(indent=2), encoding="utf-8")
+        return path
+
 
 def _safe_name(name: str) -> str:
     """Prevent path traversal / odd characters in an attachment filename."""

@@ -136,14 +136,16 @@ class Database:
 
     # --- Quarantine (unmatched emails) -----------------------------------
     def quarantine_email(self, message_id: str, sender: str, subject: str,
-                         reason: str, payload: str) -> None:
-        self._conn.execute(
+                         reason: str, payload: str) -> bool:
+        """Quarantine an unmatched email. Returns True only if newly inserted."""
+        cursor = self._conn.execute(
             "INSERT INTO quarantine(message_id, sender, subject, reason, data, created_at) "
             "VALUES(?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(message_id) DO NOTHING",
             (message_id, sender, subject, reason, payload, _now()),
         )
         self._conn.commit()
+        return cursor.rowcount > 0
 
     def list_quarantine(self, include_resolved: bool = False) -> list[dict]:
         sql = "SELECT * FROM quarantine"

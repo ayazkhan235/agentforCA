@@ -1,19 +1,23 @@
-"""The per-client pipeline with a human-approval gate.
+"""The per-client pipeline: ingest → export → reconcile → save file → notify CA.
 
 Flow (per client, per period)::
 
-    ingest ─► RECEIVED ─► process ─► TALLY_EXPORTED ─► RECONCILED ─►
-    AWAITING_APPROVAL  ── (CA clicks Approve) ──►  APPROVED ─► FILED
+    ingest ─► RECEIVED ─► process_job ─► TALLY_EXPORTED ─► RECONCILED ─►
+    DONE (file saved, CA notified)
+    BLOCKED (blocking errors, CA notified to fix Tally data)
 
-The pipeline **hard-stops** at ``AWAITING_APPROVAL``. Filing runs only via
-``approve_and_file``, and only when there are no blocking (ERROR-severity) issues.
-Every step is idempotent: re-running ``ingest`` / ``process_job`` for the same
+No approval gate — the CA receives a plain notification email and manually
+uploads the ready-to-file JSON to the GST portal to sign and submit.
+Every step is idempotent: re-running ingest / process_job for the same
 client+period updates the same job rather than duplicating work.
 """
 
 from __future__ import annotations
 
+import calendar
 import logging
+from decimal import Decimal
+from pathlib import Path
 
 from .db import Database
 from .gst.provider import GstProvider
@@ -27,6 +31,13 @@ from .review.ai_review import AiReviewer
 from .tally.exports import TallyExporter
 
 log = logging.getLogger("gst_agent.orchestrator")
+
+
+def _format_period(period: str) -> str:
+    """Convert MMYYYY to 'Month YYYY', e.g. '062026' → 'June 2026'."""
+    mm = int(period[:2])
+    yyyy = period[2:]
+    return f"{calendar.month_name[mm]} {yyyy}"
 
 
 class Orchestrator:
@@ -75,15 +86,17 @@ class Orchestrator:
         match = matcher.match(email)
 
         if not match.matched:
-            self._db.quarantine_email(
+            att_names = [a.filename for a in email.attachments]
+            is_new = self._db.quarantine_email(
                 email.message_id, email.sender, email.subject,
                 match.reason, email.model_dump_json(),
             )
+            if is_new:
+                self._notify_unmatched(email, att_names, match.reason)
             log.info("quarantined email %s (%s)", email.message_id, match.reason)
             return None
 
         client_code = match.client_code
-        # Learn the sender for next month when the match was highly confident.
         if match.confidence >= 0.95:
             self._db.remember_sender(email.sender, client_code)
 
@@ -106,7 +119,7 @@ class Orchestrator:
         log.info("filed %d attachment(s) for %s", len(saved), job_id)
         return job
 
-    # --- Phases 2-4: export, reconcile, review, stage -------------------
+    # --- Phase 2: export, reconcile, save file, notify ------------------
     def process_job(self, job_id: str) -> Job:
         job = self._require_job(job_id)
         client = self._db.get_client(job.client_code)
@@ -123,57 +136,82 @@ class Orchestrator:
             issues, itc_diff = report.build_report(sales, purchases=[], gstr2b=gstr2b)
             job.issues = issues
 
-            draft = ReturnDraft(period=job.period, return_type="GSTR1",
-                                invoices=sales, itc_mismatch=itc_diff)
-            draft = self._gsp.stage_return(draft, client.gstin)
+            draft = ReturnDraft(
+                period=job.period,
+                return_type="GSTR1",
+                invoices=sales,
+                itc_mismatch=itc_diff,
+            )
+            return_path = self._store.save_return_file(job.client_code, job.period, draft)
             job.draft = draft
-            job.status = JobStatus.AWAITING_APPROVAL
+            job.status = JobStatus.RECONCILED
             self._db.save_job(job)
-        except Exception as exc:  # noqa: BLE001 - surface any adapter failure on the job
+
+        except Exception as exc:  # noqa: BLE001
             return self._fail(job, f"{type(exc).__name__}: {exc}")
 
-        self._send_summary(client, job)
-        return job
-
-    # --- Phase 5: approval gate -----------------------------------------
-    def approve_and_file(self, job_id: str) -> Job:
-        job = self._require_job(job_id)
-        if job.status is not JobStatus.AWAITING_APPROVAL:
-            raise RuntimeError(f"job {job_id} is not awaiting approval (is {job.status.value})")
         if job.blocking_issues:
-            raise RuntimeError(
-                f"job {job_id} has {len(job.blocking_issues)} blocking issue(s); "
-                f"resolve them before filing"
-            )
-        client = self._db.get_client(job.client_code)
-        if client is None or job.draft is None:
-            return self._fail(job, "missing client or staged draft at approval")
+            job.status = JobStatus.BLOCKED
+            self._db.save_job(job)
+            self._notify_blocked(client, job)
+        else:
+            job.status = JobStatus.DONE
+            self._db.save_job(job)
+            self._notify_ready(client, job, return_path, sales)
 
-        job.status = JobStatus.APPROVED
-        self._db.save_job(job)
-        arn = self._gsp.file_return(job.draft, client.gstin)
-        job.draft = job.draft.model_copy(update={"gsp_reference": arn})
-        job.status = JobStatus.FILED
-        self._db.save_job(job)
-        self._notify.send(
-            f"GST filed: {client.name} {job.period}",
-            f"Return filed for {client.name} (GSTIN {client.gstin}).\nARN: {arn}",
-        )
         return job
+
+    # --- Notification helpers -------------------------------------------
+    def _notify_ready(self, client, job: Job, file_path: Path, sales: list) -> None:
+        total_tax = sum((inv.igst + inv.cgst + inv.sgst for inv in sales), Decimal("0"))
+        period_fmt = _format_period(job.period)
+        warnings = [i for i in job.issues if i.severity.value == "warning"]
+        warn_block = ""
+        if warnings:
+            lines = "\n".join(f"  ⚠ {w.message}" for w in warnings)
+            warn_block = f"\n\nWarnings ({len(warnings)}):\n{lines}"
+        body = (
+            f"File saved to: {file_path}\n"
+            f"Invoices: {len(sales)} | Total tax: ₹{int(total_tax):,}"
+            f"{warn_block}\n\n"
+            "Next step: Upload the file to the GST portal and file with DSC/EVC."
+        )
+        self._notify.send(
+            f"GSTR-1 ready — {client.name}, {period_fmt}",
+            body,
+        )
+
+    def _notify_blocked(self, client, job: Job) -> None:
+        period_fmt = _format_period(job.period)
+        lines = "\n".join(f"  ✗ {e.message}" for e in job.blocking_issues)
+        body = (
+            f"Cannot file — blocking errors found:\n{lines}\n\n"
+            "Fix the data in Tally, then the system will re-process on the next "
+            "scheduled run."
+        )
+        self._notify.send(
+            f"GSTR-1 BLOCKED — {client.name}, {period_fmt} (action needed)",
+            body,
+        )
+
+    def _notify_unmatched(self, email, attachment_names: list[str], reason: str) -> None:
+        att_list = ", ".join(attachment_names) if attachment_names else "none"
+        body = (
+            "Could not identify the client for an incoming email:\n"
+            f"  From: {email.sender}\n"
+            f"  Subject: {email.subject}\n"
+            f"  Attachment: {att_list}\n"
+            f"  Reason: {reason}\n\n"
+            "To fix: Open sender_map.csv and add this row:\n"
+            f"  {email.sender}, <CLIENT_CODE>\n\n"
+            "The system will pick it up on the next scheduled run."
+        )
+        self._notify.send(
+            "Unmatched email — needs your attention",
+            body,
+        )
 
     # --- helpers ---------------------------------------------------------
-    def _send_summary(self, client, job: Job) -> None:
-        if self._reviewer is not None:
-            body = self._reviewer.summarise_issues(client, job.issues)
-        else:
-            body = "\n".join(f"[{i.severity.value}] {i.message}" for i in job.issues) \
-                or "No exceptions found."
-        status_line = "Waiting for CA review." if job.issues else "Ready to file."
-        self._notify.send(
-            f"GST review: {client.name} {job.period} — {len(job.issues)} issue(s)",
-            f"{body}\n\nStatus: {status_line}",
-        )
-
     def _require_job(self, job_id: str) -> Job:
         job = self._db.get_job(job_id)
         if job is None:

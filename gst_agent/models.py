@@ -23,10 +23,9 @@ class JobStatus(str, enum.Enum):
     RECEIVED = "received"            # email ingested, attachments filed
     TALLY_EXPORTED = "tally_exported"
     RECONCILED = "reconciled"        # GSTR-2B fetched + rules run
-    AWAITING_APPROVAL = "awaiting_approval"  # hard stop — CA must approve
-    APPROVED = "approved"
-    FILED = "filed"
-    FAILED = "failed"
+    DONE = "done"                    # file saved to folder, CA notified
+    BLOCKED = "blocked"              # blocking errors found; CA notified, fix Tally data
+    FAILED = "failed"                # unexpected exception in the pipeline
 
 
 class Severity(str, enum.Enum):
