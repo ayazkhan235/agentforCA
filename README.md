@@ -77,6 +77,26 @@ backups/<CODE>/<MMYYYY>.xml                ← rolling 3-month Tally backups
 gst_agent.db                               ← SQLite: clients, jobs, quarantine
 ```
 
+## Client onboarding email (send this to every client once)
+
+Matching is far more accurate when clients use a fixed subject line. Send each
+client this instruction (also see `SUGGESTED_SUBJECT_FORMAT` in
+`gst_agent/ingestion/client_matcher.py`):
+
+> **Subject to use every month:** `GST <Your Company Name> <Month Year>`
+> Example: `GST ABC Pvt Ltd June 2026`
+>
+> Please email your monthly GST data (Tally export, JSON, or the Excel
+> template we provided) to this address with the subject above. Attach the
+> file for one month per email. Files sent with this subject are filed
+> automatically; anything else may be delayed while we identify it manually.
+
+Then put each client's company name (and common short forms) in the
+`keywords` column of `clients.csv` — the subject rule matches at 0.90
+confidence with zero AI cost, and the attachment lands in the right
+`client_files/<CODE>/<MMYYYY>/` folder on the very first email from any new
+sender address.
+
 ## Email → client matching (never guesses silently)
 
 1. Deterministic signals first — learned sender, sender address, GSTIN in body,

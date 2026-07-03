@@ -27,6 +27,20 @@ from ..models import Client, ClientMatch, EmailMessage
 # A GSTIN is 15 chars: 2 digit state code, 10-char PAN, entity digit, 'Z', checksum.
 _GSTIN_RE = re.compile(r"\b\d{2}[A-Z]{5}\d{4}[A-Z]\d[A-Z]\d\b")
 
+# RECOMMENDED CLIENT SUBJECT CONVENTION
+# The CA should instruct every client to use this subject format when sending
+# their monthly data (see README "Client onboarding email"):
+#
+#     GST <Company Name> <Month Year>     e.g.  "GST ABC Pvt Ltd June 2026"
+#
+# With the company name in the subject, matching hits the deterministic
+# subject-keyword rule (0.90 confidence) even for a brand-new sender address —
+# no AI call, no quarantine, and the attachment files into the right
+# <CODE>/<MMYYYY>/ folder on the first run. Put each client's company name
+# (and short name variants) in the clients.csv `keywords` column to make
+# this work.
+SUGGESTED_SUBJECT_FORMAT = "GST <Company Name> <Month Year>"
+
 # Callable[[email, candidate clients], (client_code | None, confidence 0..1)]
 AiClassifier = Callable[[EmailMessage, list[Client]], tuple[str | None, float]]
 
