@@ -6,7 +6,7 @@ import pytest
 
 from gst_agent.db import Database
 from gst_agent.ingestion.csv_loader import sync_clients
-from gst_agent.ingestion.filing_store import FilingStore, _dedupe, _safe_name
+from gst_agent.ingestion.filing_store import FilingStore, _safe_name
 from gst_agent.models import Attachment
 from gst_agent.tally.client import TallyError, _validate_voucher_xml
 

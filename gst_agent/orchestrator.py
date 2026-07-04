@@ -44,7 +44,7 @@ from .notify import Notifier, NullNotifier
 from .review import report
 from .review.ai_review import AiReviewer
 from .tally.exports import TallyExporter
-from .tally.importer import MockTallyImporter, TallyImporter, ValidationError
+from .tally.importer import ValidationError
 
 log = logging.getLogger("gst_agent.orchestrator")
 
@@ -149,13 +149,17 @@ class Orchestrator:
                 self._notify.send,
                 f"Password protected file(s) — {client_code} {period}",
                 f"The following file(s) from {client_code} are password protected "
-                f"and could not be classified:\n\n"
+                f"and could not be opened:\n\n"
                 + "\n".join(f"  • {f}" for f in protected_files)
                 + "\n\nThey have been saved in the _unknown/ folder.\n"
-                "Please either:\n"
-                "  1. Ask the client to resend without password, OR\n"
-                "  2. Register the client's file password in clients.csv "
-                "(file_password column).",
+                "Please do ONE of the following, then re-run:\n"
+                "  1. Register the client's file password in clients.csv "
+                "(file_password column) — future files decrypt automatically, OR\n"
+                "  2. Ask the client to resend the file without a password, OR\n"
+                "  3. Open the file yourself with the password, re-save it "
+                "unprotected, and move it out of _unknown/ into the period folder.\n\n"
+                "If a password IS registered but this still failed, the password "
+                "is wrong or has changed — confirm it with the client.",
             )
 
         job.status = JobStatus.RECEIVED
@@ -210,14 +214,17 @@ class Orchestrator:
             self._db.save_job(job)
 
         except ValidationError as exc:
-            # Staging validation failed — real Tally untouched.
-            self._notify.send(
+            # Staging validation failed — real Tally untouched. Mark the job
+            # FAILED first so a flaky notifier can't leave it in a stale state.
+            failed = self._fail(job, str(exc))
+            self._safe_notify(
+                self._notify.send,
                 f"GSTR-1 IMPORT FAILED — {client.name}, {_format_period(job.period)}",
                 f"Tally XML import failed validation:\n{exc}\n\n"
                 "The client's data has NOT been imported into your Tally. "
                 "Ask the client to re-export from a clean period.",
             )
-            return self._fail(job, str(exc))
+            return failed
 
         except Exception as exc:  # noqa: BLE001
             return self._fail(job, f"{type(exc).__name__}: {exc}")
@@ -271,7 +278,8 @@ class Orchestrator:
                 f"Unreadable file — {client.name}, {_format_period(job.period)}",
                 f"A file was received but its format cannot be processed automatically.\n"
                 f"Folder: {folder}\n\n"
-                "Supported formats: GSTR-1 JSON, Tally XML, Excel (.xlsx).\n"
+                "Supported formats: GSTR-1 JSON, Tally XML, Excel (.xlsx only — "
+                "for legacy .xls, ask the client to re-save as .xlsx).\n"
                 "Please process this client manually.",
             )
             return None, ""

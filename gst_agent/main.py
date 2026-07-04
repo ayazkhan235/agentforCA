@@ -2,8 +2,9 @@
 
 Usage::
 
-    python -m gst_agent.main ingest   [--period MMYYYY]   # fetch mail, file, queue
-    python -m gst_agent.main process  [--period MMYYYY]   # export + reconcile + notify
+    python -m gst_agent.main ingest     [--period MMYYYY]   # fetch mail, file, queue
+    python -m gst_agent.main process    [--period MMYYYY]   # export + reconcile + notify
+    python -m gst_agent.main quarantine [--resolve MSG_ID]  # list / resolve unmatched mail
 
 If --period is omitted, both commands default to the previous calendar month.
 Wiring is driven entirely by ``.env`` (see ``.env.example``). With defaults
@@ -116,14 +117,26 @@ def main() -> None:
     )
     p_proc.add_argument("--client", help="process a single client code only")
 
+    p_quar = sub.add_parser(
+        "quarantine", help="list unmatched emails, or mark one resolved"
+    )
+    p_quar.add_argument(
+        "--resolve", metavar="MESSAGE_ID",
+        help="mark this quarantined email as resolved (after fixing sender_map.csv)",
+    )
+
     args = parser.parse_args()
+
+    db = Database(s.db_path)
+    _sync_csv(db)
+
+    if args.command == "quarantine":
+        _run_quarantine(db, args.resolve)
+        return
 
     period = args.period or _current_period()
     if not re.match(r"^(0[1-9]|1[0-2])\d{4}$", period):
         parser.error(f"invalid --period {period!r}: want MMYYYY, e.g. 062026")
-
-    db = Database(s.db_path)
-    _sync_csv(db)
 
     if args.command == "ingest":
         orch = build_orchestrator(db)
@@ -134,13 +147,36 @@ def main() -> None:
     elif args.command == "process":
         orch = build_orchestrator(db)
         codes = [args.client] if args.client else [c.code for c in db.list_clients()]
+        processed = 0
         for code in codes:
             job = db.get_job(f"{code}:{period}")
             if job is None:
+                if args.client:
+                    print(f"{code}:{period}: no job found — run ingest first?")
                 continue
             result = orch.process_job(job.id)
+            processed += 1
             print(f"{result.id}: {result.status.value} "
                   f"({len(result.issues)} issue(s))")
+        if not args.client and processed == 0:
+            print(f"No jobs found for period {period} — run ingest first?")
+
+
+def _run_quarantine(db: Database, resolve_id: str | None) -> None:
+    if resolve_id:
+        db.resolve_quarantine(resolve_id)
+        print(f"Marked {resolve_id} resolved.")
+        return
+    entries = db.list_quarantine()
+    if not entries:
+        print("Quarantine is empty.")
+        return
+    print(f"{len(entries)} unresolved email(s):")
+    for e in entries:
+        print(f"  {e['message_id']}  {e['created_at'][:10]}  "
+              f"from {e['sender']!r}  subject {e['subject']!r}  ({e['reason']})")
+    print("\nTo resolve: add the sender to sender_map.csv, then run\n"
+          "  python -m gst_agent.main quarantine --resolve <MESSAGE_ID>")
 
 
 if __name__ == "__main__":

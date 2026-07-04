@@ -59,8 +59,16 @@ class EmailNotifier:
         raise last_exc  # type: ignore[misc]  # loop always sets it before falling through
 
     def _send_once(self, msg: _Email) -> None:
-        with smtplib.SMTP(self._host, self._port, timeout=self._timeout) as smtp:
-            smtp.starttls()
-            if self._user:
-                smtp.login(self._user, self._password)
-            smtp.send_message(msg)
+        # Port 465 is implicit TLS (SMTPS); everything else (587, 25) is
+        # plain SMTP upgraded with STARTTLS.
+        if self._port == 465:
+            with smtplib.SMTP_SSL(self._host, self._port, timeout=self._timeout) as smtp:
+                if self._user:
+                    smtp.login(self._user, self._password)
+                smtp.send_message(msg)
+        else:
+            with smtplib.SMTP(self._host, self._port, timeout=self._timeout) as smtp:
+                smtp.starttls()
+                if self._user:
+                    smtp.login(self._user, self._password)
+                smtp.send_message(msg)

@@ -1,7 +1,6 @@
 """Tests for file format detection and best-file picking."""
 
 import json
-from pathlib import Path
 
 from gst_agent.ingestion.file_detector import (
     FORMAT_EXCEL,

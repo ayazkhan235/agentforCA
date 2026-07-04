@@ -39,6 +39,8 @@ cp .env.example .env          # fill in Gmail/SMTP settings
 
 python -m gst_agent.main ingest  --period 062026   # fetch mail, file attachments
 python -m gst_agent.main process --period 062026   # extract → validate → Excel + notify
+python -m gst_agent.main quarantine                 # list unmatched emails
+python -m gst_agent.main quarantine --resolve <ID>  # mark one handled
 ```
 
 `run.bat` wraps both commands for Windows Task Scheduler (run on the 5th of
@@ -55,7 +57,7 @@ the DB every run); unmatched sender addresses are mapped in `sender_map.csv`.
 | email | `a@abc.in;b@abc.in` | semicolon-separated |
 | keywords | `abc,gst june` | optional subject-line match |
 | tally_company | `ABC Pvt Ltd` | exact TallyPrime company name |
-| file_password | `abc123` | optional — tried on password-protected attachments |
+| file_password | `abc123` | optional — decrypts password-protected .xlsx automatically |
 
 ### Job lifecycle
 
@@ -104,10 +106,15 @@ sender address.
 2. Claude fallback for ambiguous mail, behind a confidence gate
    (leave `ANTHROPIC_API_KEY` blank to run without AI).
 3. Anything below threshold is **quarantined** and the CA is emailed once with
-   the exact `sender_map.csv` row to add.
+   the exact `sender_map.csv` row to add. `python -m gst_agent.main quarantine`
+   lists the queue; `--resolve <MESSAGE_ID>` marks an entry handled.
 
-Password-protected attachments: the client's pre-registered `file_password` is
-tried first; if it fails the file lands in `_unknown/` and the CA is notified.
+Password-protected .xlsx attachments: the client's pre-registered `file_password`
+is tried first (decryption via msoffcrypto-tool); on success the decrypted file
+is filed normally. If no password is registered or it fails, the file lands in
+`_unknown/` and the CA is notified with the three ways to fix it (register the
+password, ask for an unprotected resend, or unlock manually). Legacy `.xls`
+files are not supported — the CA is asked to have the client re-save as `.xlsx`.
 
 ## Testing
 

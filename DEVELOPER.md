@@ -79,7 +79,8 @@ connection; **not** concurrency-safe — the batch runs single-threaded.
 - Learned senders: **`remember_sender`**, **`lookup_sender`** (lowercased).
 - Quarantine: **`quarantine_email`** (INSERT-or-ignore; returns True only for a
   *new* row — that bool is what stops repeat CA notifications),
-  **`list_quarantine`**, **`resolve_quarantine`**.
+  **`list_quarantine`**, **`resolve_quarantine`** (surfaced via the
+  `quarantine` CLI subcommand in `main.py`).
 
 ### `orchestrator.py` — The pipeline
 - **`Orchestrator(db, files_root, mail_source, tally_exporter, *,
@@ -139,18 +140,25 @@ connection; **not** concurrency-safe — the batch runs single-threaded.
 **`filing_store.py`**
 - **`detect_kind(filename)`** — regex patterns → sales/purchase/bank/
   instructions/notice/unknown.
-- **`detect_kind_from_content(filename, content, password)`** — second chance
-  when the filename says nothing: reads Excel first-row headers or first PDF
-  page text and classifies. Returns `(kind, is_protected)`.
-- **`is_excel_protected(content)`** — CFBF magic-header check (encrypted Office
-  files aren't zip archives).
+- **`detect_kind_from_content(filename, content)`** — second chance
+  when the filename says nothing: reads .xlsx first-row headers or first PDF
+  page text and classifies. Expects plaintext bytes (decryption happens in
+  `save_attachment` first); legacy .xls is skipped — openpyxl can't read it.
+- **`is_excel_protected(content)`** — CFBF magic-header check. Only meaningful
+  for .xlsx (a plain .xlsx is a zip archive); never call it for legacy .xls,
+  which is CFBF even when unprotected.
+- **`decrypt_excel(content, password)`** — decrypts a protected .xlsx via
+  msoffcrypto-tool; returns plaintext bytes, or None on wrong password /
+  missing library (never raises).
 - **`_peek_excel` / `_peek_pdf`** — the actual content readers; every failure
   degrades to `"unknown"`, never raises.
 - **`FilingStore(files_root)`**
   - **`folder_for(client_code, period)`** — `<root>/<CODE>/<MMYYYY>/`.
     Validates `client_code` (`[A-Za-z0-9_-]+`) and `period` (MMYYYY, month
     01–12) so a bad clients.csv value can never escape `files_root`.
-  - **`save_attachment(..., file_password)`** — classify (filename, then
+  - **`save_attachment(..., file_password)`** — handle encrypted .xlsx up
+    front (decrypt with `file_password` and file the PLAINTEXT bytes, or divert
+    to `_unknown/` with `is_protected=True`), then classify (filename, then
     content-peek), write to the folder (`_unknown/` when unclassifiable),
     return the updated `Attachment`. The content-peek is skipped for files
     over `MAX_PEEK_BYTES` (30 MB) — decompression-bomb guard. Writes are
