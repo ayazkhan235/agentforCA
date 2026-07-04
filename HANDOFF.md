@@ -101,7 +101,7 @@ When `process_job` runs, `pick_best_file(folder)` scans the client's period fold
 |---|---|---|
 | GSTR-1 JSON | `.json` extension + contains `b2b`/`fp`/`invoices` key | `gstr1_json_parser.py` |
 | Tally XML | `.xml` extension | `tally/importer.py` (staging flow) |
-| Excel template | `.xlsx`/`.xls` extension | `excel_parser.py` |
+| Excel template | `.xlsx` extension (legacy `.xls` unsupported → CA notified) | `excel_parser.py` |
 | Unknown | Everything else | CA notified; skip |
 
 Priority order: JSON > XML > Excel (highest-confidence source wins).

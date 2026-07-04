@@ -16,14 +16,12 @@ on rejected files.
 
 from __future__ import annotations
 
-import calendar
 import logging
-from pathlib import Path
 from typing import Protocol
 
 from ..models import Invoice
 from .backup import BackupManager
-from .exports import MockTallyExporter, TallyExporter, parse_invoices
+from .exports import TallyExporter
 
 log = logging.getLogger("gst_agent.tally.importer")
 
@@ -117,7 +115,6 @@ def _validate(invoices: list[Invoice], period: str) -> list[str]:
 
     mm = int(period[:2])
     yyyy = int(period[2:])
-    last_day = calendar.monthrange(yyyy, mm)[1]
 
     wrong_period: list[str] = []
     duplicate_check: set[str] = set()

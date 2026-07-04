@@ -3,7 +3,6 @@
 from decimal import Decimal
 from pathlib import Path
 
-import pytest
 
 from gst_agent.ingestion.excel_parser import parse_excel_template
 
@@ -69,7 +68,9 @@ def test_unknown_supply_type_defaults_to_b2b(tmp_path):
 def test_empty_file_returns_empty(tmp_path):
     from openpyxl import Workbook
     f = tmp_path / "empty.xlsx"
-    wb = Workbook(); wb.active.append(["Invoice No"]); wb.save(str(f))
+    wb = Workbook()
+    wb.active.append(["Invoice No"])
+    wb.save(str(f))
     assert parse_excel_template(f) == []
 
 

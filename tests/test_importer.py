@@ -1,6 +1,6 @@
 """Tests for TallyImporter staging flow and validation."""
 
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal
 
 import pytest
@@ -17,7 +17,6 @@ def _inv(
     txval: float = 10000,
     igst: float = 1800,
 ) -> Invoice:
-    from datetime import datetime
     return Invoice(
         invoice_no=no,
         invoice_date=datetime.fromisoformat(date_str),

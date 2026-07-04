@@ -14,10 +14,16 @@ text) for a second chance. Anything still ambiguous is kept but marked ``unknown
 and dropped in ``_unknown/`` — the same quarantine philosophy as client matching:
 keep it, flag it, never mis-file it.
 
-Password-protected files (ported from branch claude/gsp-gstn-definitions-b7ltep):
+Password-protected .xlsx files (ported from branch claude/gsp-gstn-definitions-b7ltep):
   Option 1 — protected + no usable password → saved to _unknown/, CA notified.
   Option 3 — the client's pre-registered password (Client.file_password) is tried
-             before giving up.
+             first; on success the DECRYPTED bytes are filed so downstream
+             parsing (excel_parser) just works. Decryption uses msoffcrypto-tool.
+
+Legacy .xls files are NOT supported (openpyxl cannot read them, and their CFBF
+container is indistinguishable from an encrypted .xlsx by magic bytes alone).
+They are filed by filename signal only and the pipeline later asks the CA to
+have the client re-send as .xlsx.
 """
 
 from __future__ import annotations
@@ -55,60 +61,68 @@ def detect_kind(filename: str) -> str:
     return "unknown"
 
 
-def detect_kind_from_content(
-    filename: str, content: bytes, password: str | None = None
-) -> tuple[str, bool]:
+def detect_kind_from_content(filename: str, content: bytes) -> str:
     """Peek inside the file when filename gives no signal.
 
-    Excel: reads first-row headers and matches against known patterns.
-    PDF:   extracts first 1000 chars of text and matches against patterns.
+    Excel (.xlsx): reads first-row headers and matches against known patterns.
+    PDF:           extracts first 1000 chars of text and matches against patterns.
 
-    Returns (kind, is_protected):
-      kind         — detected kind or "unknown"
-      is_protected — True if file is password protected and could not be read
+    ``content`` must already be plaintext — encrypted .xlsx is handled (decrypted
+    or diverted to _unknown/) by :meth:`FilingStore.save_attachment` before this
+    is called. Legacy .xls is skipped: openpyxl cannot read it.
     """
     ext = Path(filename).suffix.lower()
 
-    if ext in (".xlsx", ".xls"):
-        if is_excel_protected(content):
-            if password:
-                # Option 3: try pre-registered client password
-                log.info("trying pre-registered password for %r", filename)
-                kind = _peek_excel(content, password=password)
-                if kind != "unknown":
-                    return kind, False      # unlocked successfully
-            # Option 1: password protected, can't read
-            log.warning("file %r is password protected — saved to _unknown", filename)
-            return "unknown", True
-
-        return _peek_excel(content), False
+    if ext == ".xlsx":
+        return _peek_excel(content)
 
     if ext == ".pdf":
-        return _peek_pdf(content), False
+        return _peek_pdf(content)
 
-    return "unknown", False
+    return "unknown"
 
 
 def is_excel_protected(content: bytes) -> bool:
-    """Return True if the Excel file is password protected."""
-    # .xlsx files are zip archives — if encrypted they start with a CFBF magic header
-    # instead of the PK zip header.
+    """Return True if an .xlsx file is password protected.
+
+    Only meaningful for .xlsx: a plain .xlsx is a zip archive ("PK..."), while an
+    encrypted one is wrapped in a CFBF container. Do NOT call this for legacy
+    .xls — those are CFBF even when unprotected.
+    """
     return content[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
 
-def _peek_excel(content: bytes, password: str | None = None) -> str:
-    """Read first-row headers from an Excel file and classify.
+def decrypt_excel(content: bytes, password: str) -> bytes | None:
+    """Decrypt an encrypted .xlsx with *password*; return plaintext bytes or None.
 
-    If ``password`` is provided, tries to unlock the file first.
+    Returns None (never raises) if the password is wrong, the file is not a
+    valid encrypted Office file, or msoffcrypto-tool is not installed.
     """
+    try:
+        import msoffcrypto
+    except ImportError:
+        log.warning(
+            "msoffcrypto-tool is not installed — cannot decrypt protected files "
+            "(pip install msoffcrypto-tool)"
+        )
+        return None
+    try:
+        office = msoffcrypto.OfficeFile(io.BytesIO(content))
+        office.load_key(password=password)
+        out = io.BytesIO()
+        office.decrypt(out)
+        return out.getvalue()
+    except Exception as exc:  # noqa: BLE001 - wrong password / corrupt file
+        log.warning("decryption with registered password failed: %s", exc)
+        return None
+
+
+def _peek_excel(content: bytes) -> str:
+    """Read first-row headers from an .xlsx file and classify."""
     try:
         import openpyxl
 
-        load_kwargs: dict = {"read_only": True, "data_only": True}
-        if password:
-            load_kwargs["password"] = password
-
-        wb = openpyxl.load_workbook(io.BytesIO(content), **load_kwargs)
+        wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
         ws = wb.active
         first_row = " ".join(
             str(cell.value or "") for cell in next(ws.iter_rows(max_row=1))
@@ -163,29 +177,43 @@ class FilingStore:
         """Write ``content`` to the client's folder and return an updated Attachment.
 
         ``file_password`` is the client's pre-registered password (Option 3).
-        If the file is protected and no password works, it lands in _unknown/
-        and is_protected=True is set on the returned Attachment (Option 1).
+        A protected .xlsx that the password unlocks is saved DECRYPTED so the
+        parser can read it later. If the file is protected and no password
+        works, it lands in _unknown/ and is_protected=True is set on the
+        returned Attachment (Option 1).
         """
-        kind = detect_kind(attachment.filename)
+        ext = Path(attachment.filename).suffix.lower()
         is_protected = False
 
-        # Filename gave no signal — peek inside the file for a second chance
-        # (skipped for oversized files: decompression bombs could OOM the run).
-        if kind == "unknown" and len(content) > MAX_PEEK_BYTES:
-            log.warning("attachment %r is %d bytes — too large for content peek",
-                        attachment.filename, len(content))
-        elif kind == "unknown":
-            peeked, is_protected = detect_kind_from_content(
-                attachment.filename, content, password=file_password
-            )
-            if peeked != "unknown":
-                log.info("content peek resolved %r → %s", attachment.filename, peeked)
-                kind = peeked
-            elif is_protected:
+        # Encrypted .xlsx is handled up front, regardless of filename signal:
+        # even a correctly-named protected file is useless to the parser unless
+        # it is decrypted here.
+        if ext == ".xlsx" and is_excel_protected(content):
+            decrypted = decrypt_excel(content, file_password) if file_password else None
+            if decrypted is not None:
+                log.info("decrypted %r with the client's registered password",
+                         attachment.filename)
+                content = decrypted
+            else:
+                is_protected = True
                 log.warning(
                     "PROTECTED FILE: %r for client %s — saved to _unknown, CA notified",
                     attachment.filename, client_code,
                 )
+
+        kind = "unknown" if is_protected else detect_kind(attachment.filename)
+
+        # Filename gave no signal — peek inside the file for a second chance
+        # (skipped for oversized files: decompression bombs could OOM the run).
+        if kind == "unknown" and not is_protected:
+            if len(content) > MAX_PEEK_BYTES:
+                log.warning("attachment %r is %d bytes — too large for content peek",
+                            attachment.filename, len(content))
+            else:
+                peeked = detect_kind_from_content(attachment.filename, content)
+                if peeked != "unknown":
+                    log.info("content peek resolved %r → %s", attachment.filename, peeked)
+                    kind = peeked
 
         base = self.folder_for(client_code, period)
         target_dir = base if kind != "unknown" else base / "_unknown"

@@ -10,12 +10,12 @@ google-auth-oauthlib>=1.2
 
 # Excel / data handling
 openpyxl>=3.1
-pandas>=2.2
 pypdf>=4.0            # optional: PDF content-peek classification
+msoffcrypto-tool>=5.4 # decrypt password-protected .xlsx (clients.csv file_password)
 
 # AI review
 anthropic>=0.40
 
 # Dev / test
 pytest>=8.0
-pytest-asyncio>=0.23
+ruff>=0.4

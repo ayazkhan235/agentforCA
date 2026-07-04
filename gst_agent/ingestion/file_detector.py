@@ -3,8 +3,12 @@
 Priority when multiple files exist in a folder (most authoritative first):
   1. gstr1_json  — GSTR-1 JSON exported from Tally / portal; read directly
   2. tally_xml   — Tally voucher XML export; import via staging company
-  3. excel       — Standard CA template .xlsx/.xls; parse fixed columns
-  4. unknown     — PDF or anything else; notify CA to handle manually
+  3. excel       — Standard CA template .xlsx; parse fixed columns
+  4. unknown     — PDF, legacy .xls, or anything else; notify CA to handle manually
+
+Legacy .xls is deliberately unknown: openpyxl cannot read it, so routing it to
+the Excel parser would fail the job with an obscure error. The CA is asked to
+have the client re-save as .xlsx instead.
 
 Detection is by file extension first, then a quick content sniff for JSON/XML.
 """
@@ -28,7 +32,7 @@ def detect_format(path: Path) -> str:
     """Return the format constant for the file at *path*."""
     suffix = path.suffix.lower()
 
-    if suffix in (".xlsx", ".xls"):
+    if suffix == ".xlsx":
         return FORMAT_EXCEL
 
     if suffix == ".xml":
@@ -64,7 +68,7 @@ def pick_best_file(folder: Path) -> tuple[Path, str] | None:
         # and the TaxPower import Excel (<CODE>_GSTR1_<period>.xlsx).
         if p.name.startswith("GSTR1_") and p.suffix == ".json":
             continue
-        if "_GSTR1_" in p.name and p.suffix in (".xlsx", ".xls"):
+        if "_GSTR1_" in p.name and p.suffix == ".xlsx":
             continue
         fmt = detect_format(p)
         if fmt != FORMAT_UNKNOWN:

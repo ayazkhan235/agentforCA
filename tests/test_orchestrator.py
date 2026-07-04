@@ -9,7 +9,6 @@ New contract:
 
 import json
 from decimal import Decimal
-from pathlib import Path
 
 from gst_agent.db import Database
 from gst_agent.gst.provider import MockGstProvider

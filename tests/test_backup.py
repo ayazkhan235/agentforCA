@@ -1,10 +1,7 @@
 """Tests for the rolling 3-month backup manager."""
 
 import json
-from pathlib import Path
-from unittest.mock import patch
 
-import pytest
 
 from gst_agent.tally.backup import BackupManager, _cutoff_ym, _period_to_ym
 

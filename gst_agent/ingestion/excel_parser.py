@@ -47,7 +47,8 @@ _SKIP_INVOICE_NO = frozenset({"total", "grand total", "subtotal", "totals", "sub
 
 
 def parse_excel_template(path: Path) -> list[Invoice]:
-    """Parse *path* (.xlsx/.xls) using the standard template layout.
+    """Parse *path* (.xlsx — legacy .xls is not supported) using the standard
+    template layout.
 
     Returns a list of Invoice models. Rows that cannot be parsed are skipped
     with a warning logged — the caller decides how to surface those.
