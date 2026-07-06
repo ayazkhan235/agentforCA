@@ -41,7 +41,10 @@ python -m gst_agent.main ingest  --period 062026   # fetch mail, file attachment
 python -m gst_agent.main process --period 062026   # extract → validate → Excel + notify
 python -m gst_agent.main quarantine                 # list unmatched emails
 python -m gst_agent.main quarantine --resolve <ID>  # mark one handled
-python -m gst_agent.main watch --interval 15        # keep polling Gmail forever
+python -m gst_agent.main watch --interval 15        # keep polling Gmail for client mail
+#   watch only fetches mail FROM addresses in clients.csv / sender_map.csv
+#   that has attachments and "GST" in the subject; it re-reads clients.csv
+#   every cycle, so adding a new client there is picked up without a restart.
 ```
 
 `run.bat` wraps both commands for Windows Task Scheduler (run on the 5th of

@@ -178,8 +178,34 @@ def main() -> None:
             print(f"No jobs found for period {period} — run ingest first?")
 
 
+def _client_filter_query(db: Database, base: str) -> str | None:
+    """Build a Gmail query restricted to the master sheet (clients.csv).
+
+    Only mail that could be monthly GST data gets fetched at all:
+      - sender is one of the client emails from clients.csv / sender_map,
+      - it has attachments,
+      - the subject mentions GST (clients are told to use
+        "GST <Company Name> <Month Year>" — see client_matcher.py).
+
+    The exact client is then resolved by ClientMatcher as usual. Returns None
+    when the master sheet has no email addresses yet (nothing safe to fetch).
+    """
+    senders: set[str] = {a.lower() for a in db.list_senders()}
+    for c in db.list_clients():
+        senders.update(a.strip().lower() for a in c.email_addresses if a.strip())
+    if not senders:
+        return None
+    froms = " OR ".join(sorted(senders))
+    parts = [base.strip(), "has:attachment", "subject:GST", f"from:({froms})"]
+    return " ".join(p for p in parts if p)
+
+
 def _run_watch(db: Database, s, fixed_period: str | None, interval_min: int) -> None:
     """Poll Gmail on a loop: ingest every ``interval_min`` minutes until Ctrl-C.
+
+    Each cycle re-reads clients.csv / sender_map.csv (so the CA can add a new
+    client without restarting) and fetches only mail matching the master-sheet
+    filter from :func:`_client_filter_query`.
 
     Re-ingesting is safe: jobs are keyed by client:period (existing jobs are
     updated in place) and quarantine entries are deduplicated by message id,
@@ -190,15 +216,22 @@ def _run_watch(db: Database, s, fixed_period: str | None, interval_min: int) -> 
     if interval_min < 1:
         raise SystemExit("--interval must be at least 1 minute")
     orch = build_orchestrator(db)
-    print(f"Watching Gmail every {interval_min} min (query: {s.gmail_query!r}). "
+    print(f"Watching Gmail every {interval_min} min for client mail "
+          "(from master-sheet senders, has:attachment, subject:GST). "
           "Press Ctrl-C to stop.")
     while True:
         period = fixed_period or _current_period()
         try:
-            jobs = orch.ingest(period, query=s.gmail_query)
-            print(f"[{date.today().isoformat()}] period {period}: "
-                  f"{len(jobs)} job(s) touched, "
-                  f"{len(db.list_quarantine())} email(s) in quarantine.")
+            _sync_csv(db)  # pick up clients the CA added since last cycle
+            query = _client_filter_query(db, s.gmail_query)
+            if query is None:
+                print("clients.csv has no client email addresses yet — "
+                      "nothing to watch for; will re-check next cycle.")
+            else:
+                jobs = orch.ingest(period, query=query)
+                print(f"[{date.today().isoformat()}] period {period}: "
+                      f"{len(jobs)} job(s) touched, "
+                      f"{len(db.list_quarantine())} email(s) in quarantine.")
         except Exception:
             logging.getLogger(__name__).exception("watch cycle failed; will retry")
         try:

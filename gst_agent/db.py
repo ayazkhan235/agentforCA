@@ -127,6 +127,10 @@ class Database:
         )
         self._conn.commit()
 
+    def list_senders(self) -> list[str]:
+        rows = self._conn.execute("SELECT sender FROM sender_map").fetchall()
+        return [r["sender"] for r in rows]
+
     def lookup_sender(self, sender: str) -> str | None:
         row = self._conn.execute(
             "SELECT client_code FROM sender_map WHERE sender=?", (sender.lower(),)
