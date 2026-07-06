@@ -3,6 +3,7 @@
 Usage::
 
     python -m gst_agent.main ingest     [--period MMYYYY]   # fetch mail, file, queue
+    python -m gst_agent.main watch      [--interval MIN]    # ingest on a loop, forever
     python -m gst_agent.main process    [--period MMYYYY]   # export + reconcile + notify
     python -m gst_agent.main quarantine [--resolve MSG_ID]  # list / resolve unmatched mail
 
@@ -117,6 +118,18 @@ def main() -> None:
     )
     p_proc.add_argument("--client", help="process a single client code only")
 
+    p_watch = sub.add_parser(
+        "watch", help="run ingest repeatedly, polling Gmail for new mail"
+    )
+    p_watch.add_argument(
+        "--period", default=None,
+        help="MMYYYY, e.g. 062026 (default: previous month, re-evaluated each cycle)",
+    )
+    p_watch.add_argument(
+        "--interval", type=int, default=15, metavar="MIN",
+        help="minutes between polls (default: 15)",
+    )
+
     p_quar = sub.add_parser(
         "quarantine", help="list unmatched emails, or mark one resolved"
     )
@@ -138,7 +151,10 @@ def main() -> None:
     if not re.match(r"^(0[1-9]|1[0-2])\d{4}$", period):
         parser.error(f"invalid --period {period!r}: want MMYYYY, e.g. 062026")
 
-    if args.command == "ingest":
+    if args.command == "watch":
+        _run_watch(db, s, args.period, args.interval)
+
+    elif args.command == "ingest":
         orch = build_orchestrator(db)
         jobs = orch.ingest(period, query=s.gmail_query)
         print(f"Ingested {len(jobs)} job(s) for period {period}; "
@@ -160,6 +176,36 @@ def main() -> None:
                   f"({len(result.issues)} issue(s))")
         if not args.client and processed == 0:
             print(f"No jobs found for period {period} — run ingest first?")
+
+
+def _run_watch(db: Database, s, fixed_period: str | None, interval_min: int) -> None:
+    """Poll Gmail on a loop: ingest every ``interval_min`` minutes until Ctrl-C.
+
+    Re-ingesting is safe: jobs are keyed by client:period (existing jobs are
+    updated in place) and quarantine entries are deduplicated by message id,
+    so each cycle only adds what is genuinely new.
+    """
+    import time
+
+    if interval_min < 1:
+        raise SystemExit("--interval must be at least 1 minute")
+    orch = build_orchestrator(db)
+    print(f"Watching Gmail every {interval_min} min (query: {s.gmail_query!r}). "
+          "Press Ctrl-C to stop.")
+    while True:
+        period = fixed_period or _current_period()
+        try:
+            jobs = orch.ingest(period, query=s.gmail_query)
+            print(f"[{date.today().isoformat()}] period {period}: "
+                  f"{len(jobs)} job(s) touched, "
+                  f"{len(db.list_quarantine())} email(s) in quarantine.")
+        except Exception:
+            logging.getLogger(__name__).exception("watch cycle failed; will retry")
+        try:
+            time.sleep(interval_min * 60)
+        except KeyboardInterrupt:
+            print("Stopped.")
+            return
 
 
 def _run_quarantine(db: Database, resolve_id: str | None) -> None:

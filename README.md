@@ -41,6 +41,7 @@ python -m gst_agent.main ingest  --period 062026   # fetch mail, file attachment
 python -m gst_agent.main process --period 062026   # extract → validate → Excel + notify
 python -m gst_agent.main quarantine                 # list unmatched emails
 python -m gst_agent.main quarantine --resolve <ID>  # mark one handled
+python -m gst_agent.main watch --interval 15        # keep polling Gmail forever
 ```
 
 `run.bat` wraps both commands for Windows Task Scheduler (run on the 5th of
